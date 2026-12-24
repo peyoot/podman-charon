@@ -213,6 +213,42 @@ version_ge() {
     [[ "$(printf '%s\n%s\n' "$2" "$1" | sort -V | head -n1)" == "$2" ]]
 }
 
+# ------------------------------------------------------------------------------
+# 提权: 优先 sudo（按提示输入自己的密码）；没有 sudo 或当前用户无 sudo 权限时
+# 改用 su（输入 root 密码）。密码直接交给 sudo/su，脚本不读取也不保存。
+# ------------------------------------------------------------------------------
+ROOT_METHOD=""
+
+ensure_root_method() {
+    [[ -z "$ROOT_METHOD" ]] || return 0
+    if command -v sudo &> /dev/null; then
+        if sudo -n true 2>/dev/null; then ROOT_METHOD=sudo; return 0; fi
+        echo "   🔐 需要管理员权限，请按提示输入 $CURRENT_USER 的密码（sudo）" >&2
+        if sudo -v; then ROOT_METHOD=sudo; return 0; fi
+        echo "   ⚠️  无法使用 sudo（密码错误，或 $CURRENT_USER 不在 sudoers 中）" >&2
+    else
+        echo "   ⚠️  本机没有安装 sudo" >&2
+    fi
+    if command -v su &> /dev/null && [[ -t 0 ]]; then
+        echo "   🔐 改用 su：每个需要管理员权限的步骤会提示输入一次 root 密码" >&2
+        ROOT_METHOD=su
+        return 0
+    fi
+    echo "   ❌ 无法获取管理员权限。请让管理员给 $CURRENT_USER 授予 sudo 后重新运行。" >&2
+    return 1
+}
+
+as_root() {
+    ensure_root_method || return 1
+    if [[ "$ROOT_METHOD" == "sudo" ]]; then
+        sudo "$@"
+    else
+        local cmd
+        printf -v cmd '%q ' "$@"
+        su - root -c "$cmd"
+    fi
+}
+
 # ==============================================================================
 # 🚀 脚本主体
 # ==============================================================================
@@ -289,12 +325,11 @@ else
 fi
 
 pkg_install() {
-    echo "   需要 sudo 安装软件包: $*"
+    echo "   需要管理员权限安装软件包: $*"
     if [[ "$PKG_MANAGER" == "apt" ]]; then
-        sudo apt-get update -qq
-        sudo apt-get install -y "$@"
+        as_root sh -c 'apt-get update -qq && apt-get install -y "$@"' sh "$@"
     else
-        sudo dnf install -y "$@"
+        as_root dnf install -y "$@"
     fi
 }
 
@@ -359,8 +394,8 @@ echo "   ✅ cgroup v2"
 for name in newuidmap newgidmap; do
     binary="$(command -v "$name")" || { echo "   ❌ 找不到 $name"; exit 1; }
     if [[ ! -u "$binary" ]] && ! PATH="$PATH:/usr/sbin:/sbin" getcap "$binary" 2>/dev/null | grep -q 'cap_set[ug]id'; then
-        echo "   $binary 缺少 setuid 位，需要 sudo 添加"
-        sudo chmod u+s "$binary"
+        echo "   $binary 缺少 setuid 位，需要管理员权限添加"
+        as_root chmod u+s "$binary"
     fi
 done
 echo "   ✅ newuidmap/newgidmap 权限正常"
@@ -374,8 +409,8 @@ if ! has_map /etc/subuid || ! has_map /etc/subgid; then
     range="$start-$((start + 65535))"
     has_map /etc/subuid || MAP_ARGS+=(--add-subuids "$range")
     has_map /etc/subgid || MAP_ARGS+=(--add-subgids "$range")
-    echo "   缺少 subuid/subgid 映射，需要 sudo 为 $CURRENT_USER 分配 $range"
-    sudo usermod "${MAP_ARGS[@]}" "$CURRENT_USER"
+    echo "   缺少 subuid/subgid 映射，需要管理员权限为 $CURRENT_USER 分配 $range"
+    as_root usermod "${MAP_ARGS[@]}" "$CURRENT_USER"
     if [[ -n "$(podman ps -q 2>/dev/null)" ]]; then
         echo "   ⚠️  映射已添加。请执行 podman system migrate（会停止您正在运行的容器）后重跑本脚本。"
         exit 1
@@ -387,7 +422,7 @@ echo "   ✅ subuid/subgid 映射存在"
 # linger
 if [[ "$(loginctl show-user "$CURRENT_USER" -p Linger --value 2>/dev/null || true)" != "yes" ]]; then
     echo "   启用 linger：否则退出 SSH 后用户级服务会被停止，开机也不会自启"
-    loginctl enable-linger "$CURRENT_USER" 2>/dev/null || sudo loginctl enable-linger "$CURRENT_USER"
+    loginctl enable-linger "$CURRENT_USER" 2>/dev/null || as_root loginctl enable-linger "$CURRENT_USER"
 fi
 if [[ "$(loginctl show-user "$CURRENT_USER" -p Linger --value 2>/dev/null || true)" != "yes" ]]; then
     echo "   ❌ linger 启用失败"
@@ -405,7 +440,7 @@ PORT_START_FILE="/proc/sys/net/ipv4/ip_unprivileged_port_start"
 if (( $(cat "$PORT_START_FILE") > 80 )); then
     echo ""
     echo "   普通用户当前只能绑定 $(cat "$PORT_START_FILE") 及以上端口，绑定 80/443 需要修改内核参数。"
-    echo "   将用 sudo 写入 /etc/sysctl.d/99-charon.conf 并执行 sysctl --system。"
+    echo "   将用管理员权限写入 /etc/sysctl.d/99-charon.conf 并执行 sysctl --system。"
     echo "   注意: 修改后本机任何用户都可以监听 80 及以上端口。"
     ALLOW_SYSCTL=""
     read -t 60 -r -p "   是否继续？(y/N) [60秒后默认 N]: " ALLOW_SYSCTL || true
@@ -413,8 +448,7 @@ if (( $(cat "$PORT_START_FILE") > 80 )); then
         [yY][eE][sS]|[yY]) ;;
         *) echo "   ❌ 未修改内核参数，无法绑定 80/443，脚本退出。"; exit 1 ;;
     esac
-    echo 'net.ipv4.ip_unprivileged_port_start=80' | sudo tee /etc/sysctl.d/99-charon.conf > /dev/null
-    sudo sysctl --system > /dev/null
+    as_root sh -c 'echo net.ipv4.ip_unprivileged_port_start=80 > /etc/sysctl.d/99-charon.conf && sysctl --system > /dev/null'
     if (( $(cat "$PORT_START_FILE") > 80 )); then
         echo "   ❌ 参数未生效，可能被其他 sysctl 配置覆盖"
         exit 1
@@ -470,8 +504,8 @@ echo ""
 echo "📁 [5/8] 创建集中管理目录..."
 
 if [[ ! -d "$CHARON_BASE_DIR" || ! -O "$CHARON_BASE_DIR" ]]; then
-    sudo mkdir -p "$CHARON_BASE_DIR"
-    sudo chown "$USER_UID:$(id -g)" "$CHARON_BASE_DIR"
+    # shellcheck disable=SC2016  # 参数由内层 sh 展开
+    as_root sh -c 'mkdir -p "$1" && chown "$2" "$1"' sh "$CHARON_BASE_DIR" "$USER_UID:$(id -g)"
 fi
 mkdir -p "$CHARON_BASE_DIR/charon-data"
 
@@ -559,7 +593,7 @@ fi
 # ------------------------------------------------------------------------------
 if [[ "$HAS_LEGACY" == "true" ]]; then
     echo ""
-    echo "⚠️  检测到旧版系统级安装。需要停用并删除 /etc/systemd/system 中的旧单元（需 sudo），"
+    echo "⚠️  检测到旧版系统级安装。需要停用并删除 /etc/systemd/system 中的旧单元（需管理员权限），"
     echo "   再改装为用户级服务。密钥和数据保留，代理会短暂中断。"
     MIGRATE=""
     read -t 30 -r -p "   继续迁移？(y/N) [30秒后默认 N]: " MIGRATE || true
@@ -567,9 +601,9 @@ if [[ "$HAS_LEGACY" == "true" ]]; then
         [yY][eE][sS]|[yY]) ;;
         *) echo "   已取消，旧服务保持原样。"; exit 0 ;;
     esac
-    sudo systemctl disable --now "$CHARON_SERVICE_NAME.socket" "$CHARON_SERVICE_NAME.service" 2>/dev/null || true
-    sudo rm -f "$LEGACY_SERVICE" "$LEGACY_SOCKET"
-    sudo systemctl daemon-reload
+    as_root systemctl disable --now "$CHARON_SERVICE_NAME.socket" "$CHARON_SERVICE_NAME.service" 2>/dev/null || true
+    as_root rm -f "$LEGACY_SERVICE" "$LEGACY_SOCKET"
+    as_root systemctl daemon-reload
     echo "   ✅ 旧单元已移除"
     sleep 1
 fi
@@ -582,14 +616,14 @@ if ! systemctl --user is-active --quiet "$CHARON_SERVICE_NAME.service"; then
         port="${spec#*:}"
         [[ -n "$(ss -Hln"$proto" "sport = :$port")" ]] || continue
         PORT_BUSY=true
-        echo "❌ 端口 $port 已被占用（需要 sudo 查看占用进程）："
-        listeners="$(sudo ss -Hlnp"$proto" "sport = :$port")"
+        echo "❌ 端口 $port 已被占用（需要管理员权限查看占用进程）："
+        listeners="$(as_root ss -Hlnp"$proto" "sport = :$port")"
         pids="$(grep -o 'pid=[0-9]*' <<<"$listeners" | cut -d= -f2 | sort -u || true)"
         if [[ -z "$pids" ]]; then
             echo "   $listeners"
         fi
         for pid in $pids; do
-            echo "   PID $pid: $(sudo cat "/proc/$pid/cmdline" 2>/dev/null | tr '\0' ' ' || true)"
+            echo "   PID $pid: $(as_root cat "/proc/$pid/cmdline" 2>/dev/null | tr '\0' ' ' || true)"
         done
     done
     if [[ "$PORT_BUSY" == "true" ]]; then
