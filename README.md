@@ -121,6 +121,10 @@ Both Charon install scripts test the registry sources on every run and configure
 
 两个 Charon 安装脚本每次运行都会测试镜像源，把通过的按下载速度从快到慢写入配置。候选：`docker.xuanyuan.me`、`docker.m.daocloud.io`、`docker.1ms.run`、`mirror.ccs.tencentyun.com`（仅腾讯云内网可访问）以及 Docker Hub 本身。拉不到 `styxworks/charon`，或 `latest` 与 Docker Hub 不一致的源会被淘汰；无法直连 Docker Hub 时跳过后一项校验并给出提示。测速通常只需几秒到十几秒，网络差时约 1 分钟。Orthrus 脚本不配置镜像源。
 
+If you run your own pull-through cache, answer `y` when asked and enter its address: `host[:port]`, optionally with a project path (`harbor.example.com/dockerhub`). It is speed-tested with the others, so it is used first only if it is the fastest. For a plain-HTTP cache write `http://...` (or confirm when asked); it is then written with `insecure = true`, so use it only on a trusted network. Caches that need a login are not supported. The answer is not remembered, so enter it on every run.
+
+如果你有自建的 pull-through cache，询问时输入 `y` 再填地址：`主机[:端口]`，可带项目路径（`harbor.example.com/dockerhub`）。它和其他源一起测速，最快时才排在最前。纯 HTTP 的缓存请写 `http://...`（或在询问时确认），配置中会带 `insecure = true`，仅用于可信内网。不支持需要登录的缓存。该设置不会被记住，每次运行都要重新输入。
+
 Aliyun accelerator addresses are per account. Pass yours with `CHARON_MIRRORS` (space-separated host names; replace `your-id`). Aliyun states that the accelerator is only for use on Aliyun products and no longer syncs the newest images. The setting is not remembered, so pass it on every run.
 
 阿里云加速地址按账号分配，用 `CHARON_MIRRORS` 传入（空格分隔的主机名，把 `your-id` 换成你的）。阿里云声明该加速器仅限阿里云产品使用，且不再同步最新镜像。该设置不会被记住，每次运行都要带上。
