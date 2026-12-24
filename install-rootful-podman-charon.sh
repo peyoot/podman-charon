@@ -29,6 +29,161 @@ REGISTRY_MIRRORS=(
     "docker.m.daocloud.io"
 )
 
+# ------------------------------------------------------------------------------
+# 镜像源测速: 候选源和 Docker Hub 一起测试，按实际下载速度排序
+#   CHARON_MIRRORS="host1 host2"   追加自己的源（如阿里云专属加速地址）
+#   CHARON_SKIP_MIRROR_TEST=1      跳过测速，使用默认顺序
+# ------------------------------------------------------------------------------
+HUB_HOST="registry-1.docker.io"
+# 仅腾讯云内网可访问，其他环境探测失败属正常
+TENCENT_MIRROR="mirror.ccs.tencentyun.com"
+
+mask_host() {
+    case "$1" in
+        *.mirror.aliyuncs.com) echo "***.mirror.aliyuncs.com" ;;
+        *) echo "$1" ;;
+    esac
+}
+
+# 带匿名 token 请求仓库 API（token 经 stdin 传入，不出现在进程列表）
+registry_curl() {
+    local token="$1"; shift
+    if [[ -n "$token" ]]; then
+        printf 'Authorization: Bearer %s\n' "$token" | curl -sL -H @- "$@"
+    else
+        curl -sL "$@"
+    fi
+}
+
+# 检查一个源能否提供镜像。结果写入 $3: "ok 清单digest 层digest token" 或 "fail 原因"
+probe_mirror() {
+    local host="$1" repo="$2" out="$3" arch="$4"
+    local base="https://$1/v2" headers code auth realm service token="" digest body entries child layer
+    local accept="Accept: application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json"
+
+    headers="$(curl -s -D - -o /dev/null --connect-timeout 4 --max-time 6 "$base/")" || { echo "fail 无法连接" > "$out"; return; }
+    auth="$(tr -d '\r' <<<"$headers" | grep -i '^www-authenticate:' | head -n1)"
+    realm="$(sed -n 's/.*realm="\([^"]*\)".*/\1/p' <<<"$auth")"
+    service="$(sed -n 's/.*service="\([^"]*\)".*/\1/p' <<<"$auth")"
+    if [[ "$realm" == https://* ]]; then
+        token="$(curl -s --max-time 6 -G "$realm" --data-urlencode "service=$service" \
+            --data-urlencode "scope=repository:$repo:pull" | tr -d ' \n\r\t')"
+        body="$token"
+        token="$(sed -n 's/.*"token":"\([^"]*\)".*/\1/p' <<<"$body")"
+        [[ -n "$token" ]] || token="$(sed -n 's/.*"access_token":"\([^"]*\)".*/\1/p' <<<"$body")"
+    fi
+
+    code="$(registry_curl "$token" -o "$out.manifest" -w '%{http_code}' --max-time 10 -H "$accept" "$base/$repo/manifests/latest")"
+    [[ "$code" == "200" ]] || { echo "fail 拉取清单返回 HTTP $code" > "$out"; return; }
+    digest="$(sha256sum "$out.manifest" | cut -d' ' -f1)"
+    body="$(tr -d ' \n\r\t' < "$out.manifest")"
+
+    # 多架构清单: 再取本机架构对应的清单
+    if [[ "$body" == *'"manifests":'* ]]; then
+        entries=${body//'}}'/$'}}\n'}
+        child="$(grep "\"architecture\":\"$arch\"" <<<"$entries" | head -n1 \
+            | grep -o '"digest":"sha256:[0-9a-f]*"' | head -n1 | cut -d'"' -f4)"
+        [[ -n "$child" ]] || { echo "fail 没有 $arch 架构的镜像" > "$out"; return; }
+        body="$(registry_curl "$token" --max-time 10 -H "$accept" "$base/$repo/manifests/$child" | tr -d ' \n\r\t')"
+    fi
+
+    # 取最大的一层用于测速
+    layer="$(sed -n 's/.*"layers":\[\(.*\)/\1/p' <<<"$body" | grep -o '{[^{}]*}' \
+        | sed -n 's/.*"digest":"\(sha256:[0-9a-f]*\)".*"size":\([0-9]*\).*/\2 \1/p' \
+        | sort -rn | head -n1 | cut -d' ' -f2)"
+    [[ -n "$layer" ]] || { echo "fail 清单解析失败" > "$out"; return; }
+    echo "ok $digest $layer $token" > "$out"
+}
+
+# 测试全部候选源，把通过的按速度从快到慢写回 REGISTRY_MIRRORS
+rank_mirrors() {
+    local repo="${CHARON_IMAGE#docker.io/}"
+    repo="${repo%:*}"
+    local -a extra=() candidates=() passed=()
+    local host h arch tmp status digest layer token hub_digest="" result code speed size limit i
+
+    read -r -a extra <<<"${CHARON_MIRRORS:-}"
+    for i in "${!extra[@]}"; do
+        h="${extra[$i]#https://}"
+        h="${h%/}"
+        if [[ "$h" =~ ^[A-Za-z0-9.-]+(:[0-9]+)?$ ]]; then
+            extra[i]="$h"
+        else
+            echo "   ⚠️  忽略 CHARON_MIRRORS 中格式不对的一项（应为主机名）"
+            unset 'extra[i]'
+        fi
+    done
+
+    if [[ "${CHARON_SKIP_MIRROR_TEST:-}" == "1" ]] || ! command -v curl &> /dev/null; then
+        echo "   ℹ️ 跳过测速（CHARON_SKIP_MIRROR_TEST=1 或没有 curl），使用默认顺序"
+        REGISTRY_MIRRORS=("${extra[@]}" "${REGISTRY_MIRRORS[@]}")
+        return 0
+    fi
+
+    for host in "${extra[@]}" "$HUB_HOST" "${REGISTRY_MIRRORS[@]}" "$TENCENT_MIRROR"; do
+        [[ " ${candidates[*]} " == *" $host "* ]] || candidates+=("$host")
+    done
+
+    case "$(uname -m)" in
+        aarch64|arm64) arch=arm64 ;;
+        armv7l)        arch=arm ;;
+        *)             arch=amd64 ;;
+    esac
+
+    echo "   ⏳ 测试镜像源（网络差时可能需要约 1 分钟）..."
+    tmp="$(mktemp -d)"
+    for i in "${!candidates[@]}"; do
+        # 先写默认结果；|| true 使单个源的任何失败都不会中止脚本
+        echo "fail 超时或连接中断" > "$tmp/$i"
+        probe_mirror "${candidates[$i]}" "$repo" "$tmp/$i" "$arch" 2>/dev/null || true &
+    done
+    wait
+
+    # Hub 可直连时以它的 latest 为准
+    for i in "${!candidates[@]}"; do
+        if [[ "${candidates[$i]}" == "$HUB_HOST" ]]; then
+            read -r status digest _ < "$tmp/$i" || true
+            [[ "$status" != "ok" ]] || hub_digest="$digest"
+        fi
+    done
+    [[ -n "$hub_digest" ]] || echo "   ⚠️  无法直连 Docker Hub，不能校验各源的 latest 是否最新"
+
+    limit=$(( 30 / ${#candidates[@]} + 1 ))
+    for i in "${!candidates[@]}"; do
+        host="${candidates[$i]}"
+        status="" digest="" layer="" token=""
+        read -r status digest layer token < "$tmp/$i" || true
+        if [[ "$status" != "ok" ]]; then
+            result="$(cut -d' ' -f2- "$tmp/$i" 2>/dev/null || true)"
+            echo "   ✗ $(mask_host "$host"): ${result:-测试失败}"
+            continue
+        fi
+        if [[ -n "$hub_digest" && "$digest" != "$hub_digest" ]]; then
+            echo "   ✗ $(mask_host "$host"): latest 与 Docker Hub 不一致（过期）"
+            continue
+        fi
+        # 下载超时也算数: 按已下载部分计算速度
+        result="$(registry_curl "$token" -o /dev/null -r 0-3145727 --connect-timeout 4 --max-time "$limit" \
+            -w '%{http_code} %{speed_download} %{size_download}' "https://$host/v2/$repo/blobs/$layer" || true)"
+        read -r code speed size <<<"$result" || true
+        speed="${speed%.*}"
+        if [[ ( "$code" != "200" && "$code" != "206" ) || "${size%.*}" == "0" ]]; then
+            echo "   ✗ $(mask_host "$host"): 下载失败 (HTTP ${code:-000})"
+            continue
+        fi
+        echo "   ✓ $(mask_host "$host"): $(( speed / 1024 )) KB/s（清单 ${digest:0:12}）"
+        passed+=("$speed $host")
+    done
+    rm -rf "$tmp"
+
+    REGISTRY_MIRRORS=()
+    if (( ${#passed[@]} == 0 )); then
+        echo "   ⚠️  没有源通过测试，不配置镜像源，直接使用 Docker Hub"
+        return 0
+    fi
+    mapfile -t REGISTRY_MIRRORS < <(printf '%s\n' "${passed[@]}" | sort -rn | cut -d' ' -f2)
+}
+
 # ==============================================================================
 echo "🔧 开始配置 Charon Proxy 反向代理（Rootful 模式）..."
 echo "   集中目录: $CHARON_BASE_DIR"
@@ -86,7 +241,9 @@ fi
 # 2. 配置国内镜像加速器（写入 conf.d，不覆盖系统原文件）
 # ------------------------------------------------------------------------------
 echo ""
-echo "🌐 [2/6] 配置 Podman 国内镜像加速器..."
+echo "🌐 [2/6] 测速并配置 Podman 镜像源..."
+rank_mirrors
+
 sudo mkdir -p /etc/containers/registries.conf.d
 {
     echo '# 由 install-rootful-podman-charon.sh 生成'
