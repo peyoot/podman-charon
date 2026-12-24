@@ -9,8 +9,8 @@
 #   - 迁移只需带走: charon-proxy.env  和  charon-data/  两样东西
 #
 # 用法（以普通用户 ubuntu 运行，脚本内部按需 sudo）:
-#   chmod +x install-podman-charon.sh
-#   ./install-podman-charon.sh
+#   chmod +x install-rootful-podman-charon.sh
+#   ./install-rootful-podman-charon.sh
 #
 set -euo pipefail
 
@@ -47,6 +47,30 @@ case "${ENABLE_DISCOVERY:-}" in
 esac
 
 # ------------------------------------------------------------------------------
+# 0. 检查 80/443 是否被其他进程占用（本服务已在运行时跳过，端口由它自己占用）
+# ------------------------------------------------------------------------------
+if ! systemctl is-active --quiet "$CHARON_SERVICE_NAME.service"; then
+    PORT_BUSY=false
+    for port in 80 443; do
+        listeners="$(sudo ss -Hltnp "sport = :$port")"
+        [[ -n "$listeners" ]] || continue
+        PORT_BUSY=true
+        echo "❌ 端口 $port 已被占用："
+        pids="$(grep -o 'pid=[0-9]*' <<<"$listeners" | cut -d= -f2 | sort -u || true)"
+        if [[ -z "$pids" ]]; then
+            echo "   $listeners"
+        fi
+        for pid in $pids; do
+            echo "   PID $pid: $(sudo cat "/proc/$pid/cmdline" 2>/dev/null | tr '\0' ' ' || true)"
+        done
+    done
+    if [[ "$PORT_BUSY" == "true" ]]; then
+        echo "   请先停止占用进程（如 nginx/apache/caddy）后重新运行。"
+        exit 1
+    fi
+fi
+
+# ------------------------------------------------------------------------------
 # 1. 安装 Podman
 # ------------------------------------------------------------------------------
 echo ""
@@ -65,7 +89,7 @@ echo ""
 echo "🌐 [2/6] 配置 Podman 国内镜像加速器..."
 sudo mkdir -p /etc/containers/registries.conf.d
 {
-    echo '# 由 install-podman-charon.sh 生成'
+    echo '# 由 install-rootful-podman-charon.sh 生成'
     echo 'unqualified-search-registries = ["docker.io"]'
     echo ''
     echo '[[registry]]'
@@ -153,7 +177,14 @@ else
 fi
 
 # 关键：ExecStart 写成【单行】，避免反斜杠续行遇到空变量时断裂
-sudo tee "/etc/systemd/system/$CHARON_SERVICE_NAME.service" > /dev/null <<EOF
+UNIT_FILE="/etc/systemd/system/$CHARON_SERVICE_NAME.service"
+OLD_UNIT="$(cat "$UNIT_FILE" 2>/dev/null || true)"
+WAS_ACTIVE=false
+if systemctl is-active --quiet "$CHARON_SERVICE_NAME.service"; then
+    WAS_ACTIVE=true
+fi
+
+sudo tee "$UNIT_FILE" > /dev/null <<EOF
 [Unit]
 Description=Charon Proxy Reverse Proxy (Rootful Podman, host network)
 After=network-online.target
@@ -176,6 +207,18 @@ EOF
 sudo systemctl daemon-reload
 sudo systemctl reset-failed "$CHARON_SERVICE_NAME.service" 2>/dev/null || true
 sudo systemctl enable --now "$CHARON_SERVICE_NAME.service"
+
+# enable --now 不会重启已在运行的服务；配置（如镜像名）有变化时询问是否重启
+if [[ "$WAS_ACTIVE" == "true" && "$OLD_UNIT" != "$(cat "$UNIT_FILE")" ]]; then
+    echo ""
+    echo "⚠️ 服务配置已变化，当前运行的仍是旧容器。重启会短暂中断代理（数据保留）。"
+    RESTART_NOW=""
+    read -t 30 -r -p "   现在重启？(y/N) [30秒后默认 N]: " RESTART_NOW || true
+    case "$RESTART_NOW" in
+        [yY][eE][sS]|[yY]) sudo systemctl restart "$CHARON_SERVICE_NAME.service" ;;
+        *) echo "   ℹ️ 稍后手动执行: sudo systemctl restart $CHARON_SERVICE_NAME.service" ;;
+    esac
+fi
 
 sleep 3
 if sudo systemctl is-active "$CHARON_SERVICE_NAME.service" &>/dev/null; then
