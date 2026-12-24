@@ -27,7 +27,6 @@ CHARON_IMAGE="docker.io/styxworks/charon:latest"
 
 CURRENT_USER="$(whoami)"
 USER_UID="$(id -u)"
-export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$USER_UID}"
 
 REGISTRY_MIRRORS=(
   "docker.xuanyuan.me"
@@ -310,6 +309,65 @@ case "${ENABLE_DISCOVERY:-}" in
 esac
 
 # ------------------------------------------------------------------------------
+# 0. 准备当前用户的运行环境（必须在任何 podman 命令之前）
+#    经 su / sudo 切换过来的 shell 会带着 root 的变量和工作目录，
+#    例如 XDG_RUNTIME_DIR=/run/user/0，导致 podman 报 permission denied
+# ------------------------------------------------------------------------------
+ENV_FIXED=false
+
+USER_HOME="$(getent passwd "$USER_UID" | cut -d: -f6 || true)"
+if [[ -n "$USER_HOME" && ( ! -d "${HOME:-}" || ! -O "${HOME:-}" ) ]]; then
+    export HOME="$USER_HOME"
+    ENV_FIXED=true
+fi
+
+for var in XDG_CONFIG_HOME XDG_DATA_HOME XDG_CACHE_HOME; do
+    if [[ -n "${!var:-}" ]] && { ! mkdir -p "${!var}" 2>/dev/null || [[ ! -O "${!var}" ]]; }; then
+        unset "$var"
+        ENV_FIXED=true
+    fi
+done
+
+# 当前目录不可访问时（如停在 /root），podman 会报错
+[[ -r . && -x . ]] || cd "$HOME"
+
+if [[ ! -d "${XDG_RUNTIME_DIR:-}" || ! -O "${XDG_RUNTIME_DIR:-}" ]]; then
+    export XDG_RUNTIME_DIR="/run/user/$USER_UID"
+    export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
+    ENV_FIXED=true
+fi
+
+# linger: 创建 /run/user/<uid> 并启动用户级 systemd，退出登录后服务也不停止
+is_lingering() {
+    [[ "$(loginctl show-user "$CURRENT_USER" -p Linger --value 2>/dev/null || true)" == "yes" ]]
+}
+
+if ! is_lingering; then
+    echo ""
+    echo "启用 linger：否则退出 SSH 后用户级服务会被停止，开机也不会自启"
+    loginctl --no-ask-password enable-linger "$CURRENT_USER" 2>/dev/null \
+        || as_root loginctl enable-linger "$CURRENT_USER"
+    if ! is_lingering; then
+        echo "❌ linger 启用失败"
+        exit 1
+    fi
+fi
+
+# 刚启用 linger 时，用户级 systemd 需要几秒才能就绪
+for _ in {1..20}; do
+    systemctl --user show-environment &> /dev/null && break
+    sleep 0.5
+done
+if ! systemctl --user show-environment &> /dev/null; then
+    echo "❌ 无法连接用户级 systemd。请退出后直接用 $CURRENT_USER 登录（SSH 或控制台）再运行。"
+    exit 1
+fi
+if [[ ! -d "$XDG_RUNTIME_DIR" || ! -O "$XDG_RUNTIME_DIR" ]]; then
+    echo "❌ 运行时目录不可用: $XDG_RUNTIME_DIR。请直接用 $CURRENT_USER 登录后再运行。"
+    exit 1
+fi
+
+# ------------------------------------------------------------------------------
 # 1. 安装 Podman
 # ------------------------------------------------------------------------------
 echo ""
@@ -339,6 +397,14 @@ else
     echo "   ✅ Podman 已安装: $(podman --version)"
 fi
 command -v openssl &> /dev/null || pkg_install openssl
+if ! command -v ss &> /dev/null; then
+    if [[ "$PKG_MANAGER" == "apt" ]]; then pkg_install iproute2; else pkg_install iproute; fi
+fi
+if [[ "$PKG_MANAGER" == "apt" ]] && ! dpkg -s dbus-user-session &> /dev/null; then
+    pkg_install dbus-user-session
+    systemctl --user daemon-reload
+    systemctl --user start dbus.socket || true
+fi
 if ! command -v newuidmap &> /dev/null || ! command -v newgidmap &> /dev/null; then
     if [[ "$PKG_MANAGER" == "apt" ]]; then pkg_install uidmap; else pkg_install shadow-utils; fi
 fi
@@ -418,22 +484,6 @@ if ! has_map /etc/subuid || ! has_map /etc/subgid; then
     podman system migrate
 fi
 echo "   ✅ subuid/subgid 映射存在"
-
-# linger
-if [[ "$(loginctl show-user "$CURRENT_USER" -p Linger --value 2>/dev/null || true)" != "yes" ]]; then
-    echo "   启用 linger：否则退出 SSH 后用户级服务会被停止，开机也不会自启"
-    loginctl enable-linger "$CURRENT_USER" 2>/dev/null || as_root loginctl enable-linger "$CURRENT_USER"
-fi
-if [[ "$(loginctl show-user "$CURRENT_USER" -p Linger --value 2>/dev/null || true)" != "yes" ]]; then
-    echo "   ❌ linger 启用失败"
-    exit 1
-fi
-echo "   ✅ linger 已启用"
-
-if ! systemctl --user show-environment &> /dev/null; then
-    echo "   ❌ 无法连接用户级 systemd。请直接用该用户通过 SSH 登录后运行（不要用 su/sudo 切换）。"
-    exit 1
-fi
 
 # 低端口绑定
 PORT_START_FILE="/proc/sys/net/ipv4/ip_unprivileged_port_start"
@@ -601,7 +651,7 @@ if [[ "$HAS_LEGACY" == "true" ]]; then
         [yY][eE][sS]|[yY]) ;;
         *) echo "   已取消，旧服务保持原样。"; exit 0 ;;
     esac
-    as_root systemctl disable --now "$CHARON_SERVICE_NAME.socket" "$CHARON_SERVICE_NAME.service" 2>/dev/null || true
+    as_root systemctl disable --now "$CHARON_SERVICE_NAME.socket" "$CHARON_SERVICE_NAME.service" || true
     as_root rm -f "$LEGACY_SERVICE" "$LEGACY_SOCKET"
     as_root systemctl daemon-reload
     echo "   ✅ 旧单元已移除"
@@ -617,13 +667,14 @@ if ! systemctl --user is-active --quiet "$CHARON_SERVICE_NAME.service"; then
         [[ -n "$(ss -Hln"$proto" "sport = :$port")" ]] || continue
         PORT_BUSY=true
         echo "❌ 端口 $port 已被占用（需要管理员权限查看占用进程）："
+        ensure_root_method
         listeners="$(as_root ss -Hlnp"$proto" "sport = :$port")"
         pids="$(grep -o 'pid=[0-9]*' <<<"$listeners" | cut -d= -f2 | sort -u || true)"
         if [[ -z "$pids" ]]; then
             echo "   $listeners"
         fi
         for pid in $pids; do
-            echo "   PID $pid: $(as_root cat "/proc/$pid/cmdline" 2>/dev/null | tr '\0' ' ' || true)"
+            echo "   PID $pid: $(tr '\0' ' ' 2>/dev/null < "/proc/$pid/cmdline" || true)"
         done
     done
     if [[ "$PORT_BUSY" == "true" ]]; then
@@ -732,6 +783,9 @@ echo "     - $CHARON_ENV_FILE"
 echo "     - $CHARON_BASE_DIR/charon-data/  （复制时建议用 sudo，保证读取完整）"
 echo "   然后在新服务器上运行本脚本即可。"
 echo ""
+if [[ "$ENV_FIXED" == "true" ]]; then
+    echo "⚠️  当前 shell 不是 $CURRENT_USER 的完整登录会话。执行下列命令前请先用该用户重新登录（SSH 或控制台）。"
+fi
 echo "🔍 常用命令："
 echo "   查看服务状态:  systemctl --user status $CHARON_SERVICE_NAME.service"
 echo "   查看容器状态:  podman ps -a --filter name=$CHARON_SERVICE_NAME"
