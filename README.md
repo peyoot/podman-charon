@@ -111,6 +111,28 @@ sudo systemctl status charon-proxy.service
 sudo podman pull docker.io/styxworks/charon:latest && sudo systemctl restart charon-proxy.service
 ```
 
+## Registry mirrors / 镜像源
+
+Both Charon install scripts test the registry sources on every run and configure those that pass, fastest first. Candidates: `docker.xuanyuan.me`, `docker.m.daocloud.io`, `docker.1ms.run`, `mirror.ccs.tencentyun.com` (reachable only inside Tencent Cloud) and Docker Hub itself. A source is dropped if it cannot serve `styxworks/charon`, or if its `latest` differs from Docker Hub's. If Docker Hub is unreachable, that last check is skipped and the script says so. The test usually takes seconds and can take about a minute on a bad network. The Orthrus script does not configure mirrors.
+
+两个 Charon 安装脚本每次运行都会测试镜像源，把通过的按下载速度从快到慢写入配置。候选：`docker.xuanyuan.me`、`docker.m.daocloud.io`、`docker.1ms.run`、`mirror.ccs.tencentyun.com`（仅腾讯云内网可访问）以及 Docker Hub 本身。拉不到 `styxworks/charon`，或 `latest` 与 Docker Hub 不一致的源会被淘汰；无法直连 Docker Hub 时跳过后一项校验并给出提示。测速通常只需几秒到十几秒，网络差时约 1 分钟。Orthrus 脚本不配置镜像源。
+
+Aliyun accelerator addresses are per account. Pass yours with `CHARON_MIRRORS` (space-separated host names; replace `your-id`). Aliyun states that the accelerator is only for use on Aliyun products and no longer syncs the newest images. The setting is not remembered, so pass it on every run.
+
+阿里云加速地址按账号分配，用 `CHARON_MIRRORS` 传入（空格分隔的主机名，把 `your-id` 换成你的）。阿里云声明该加速器仅限阿里云产品使用，且不再同步最新镜像。该设置不会被记住，每次运行都要带上。
+
+```bash
+CHARON_MIRRORS="your-id.mirror.aliyuncs.com" ./install-podman-charon.sh
+```
+
+Skip the test and use the default order / 跳过测速、使用默认顺序：
+
+```bash
+CHARON_SKIP_MIRROR_TEST=1 ./install-podman-charon.sh
+```
+
+The rootful script takes the same two variables. / rootful 脚本支持同样的两个变量。
+
 ## Upgrading from the old image / 从旧镜像升级
 
 Back up first, then run the same script you installed with. Keys and data in `/opt/podman/charon-proxy` are kept. If the service is already running, answer `y` when asked to restart, otherwise the old container keeps running.
