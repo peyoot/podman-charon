@@ -67,6 +67,10 @@ Off by default; answer `y` when asked. Requires Podman >= 4.3. It mounts your us
 
 默认关闭，询问时输入 `y` 启用。需要 Podman >= 4.3。它会把当前用户的 Podman socket 挂进容器，Charon 因此能控制该用户的所有容器。
 
+In the rootful script, discovery mounts the system Podman socket and adds the container user to the socket's group (usually root). Anyone who controls Charon then effectively has root on the host.
+
+rootful 脚本启用发现时会挂载系统级 Podman socket，并把容器用户加入 socket 所属组（通常是 root 组）。控制了 Charon 就相当于拥有宿主机 root 权限。
+
 ### Manage / 常用命令
 
 ```bash

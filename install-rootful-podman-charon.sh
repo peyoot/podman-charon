@@ -171,7 +171,12 @@ echo "⚙️ [6/6] 生成 systemd 单元并启动..."
 
 # 可选：容器发现时挂载 podman socket。为空时仅多一个空格，不影响 systemd 解析。
 if [[ "$ENABLE_DISCOVERY" == "true" ]]; then
-    DISCOVERY_ARG="-v $PODMAN_SOCK_PATH:/var/run/docker.sock:ro"
+    # 镜像以非 root 用户 charon 运行，需加入 socket 所属组才能访问（通常为 GID 0，即 root 组）
+    SOCK_GID="$(sudo stat -c '%g' "$PODMAN_SOCK_PATH")"
+    DISCOVERY_ARG="--group-add $SOCK_GID -v $PODMAN_SOCK_PATH:/var/run/docker.sock:ro"
+    if [[ "$SOCK_GID" == "0" ]]; then
+        DISCOVERY_ARG="-e ALLOW_DOCKER_SOCK_GID_0=true $DISCOVERY_ARG"
+    fi
 else
     DISCOVERY_ARG=""
 fi
