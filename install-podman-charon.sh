@@ -43,6 +43,71 @@ HUB_HOST="registry-1.docker.io"
 # 仅腾讯云内网可访问，其他环境探测失败属正常
 TENCENT_MIRROR="mirror.ccs.tencentyun.com"
 
+# 自建缓存（pull-through cache）。CACHE_HTTP 非空表示该源走纯 HTTP
+CACHE_MIRROR=""
+CACHE_HTTP=""
+
+# 源的 API 根地址。location 可带项目路径: host[:port][/path]
+mirror_base() {
+    local hostport="${1%%/*}" scheme=https
+    [[ "$1" != "$CACHE_HTTP" ]] || scheme=http
+    echo "$scheme://$hostport/v2"
+}
+
+mirror_repo() {
+    local hostport="${1%%/*}"
+    local prefix="${1#"$hostport"}"
+    prefix="${prefix#/}"
+    echo "${prefix:+$prefix/}$2"
+}
+
+# 仓库 API 是否有响应（401 表示需要取 token，也算正常）
+api_alive() {
+    local code
+    code="$(curl -s -o /dev/null -w '%{http_code}' --connect-timeout 4 --max-time 6 "$1/" || true)"
+    [[ "$code" == "200" || "$code" == "401" ]]
+}
+
+ask_cache() {
+    local answer="" input="" scheme="" use_http=""
+    CACHE_MIRROR=""
+    CACHE_HTTP=""
+    echo ""
+    read -t 15 -r -p "   是否使用自建的 pull-through cache？(y/N) [15秒后默认 N]: " answer || true
+    case "$answer" in
+        [yY][eE][sS]|[yY]) ;;
+        *) return 0 ;;
+    esac
+
+    while true; do
+        input=""
+        read -r -p "   缓存的网址或 IP（如 192.168.1.10:5000、http://10.0.0.2:5000、harbor.example.com/dockerhub；直接回车放弃）: " input || true
+        [[ -n "$input" ]] || { echo "   ℹ️ 未使用自建缓存"; return 0; }
+        scheme=""
+        case "$input" in
+            http://*)  scheme=http;  input="${input#http://}" ;;
+            https://*) scheme=https; input="${input#https://}" ;;
+        esac
+        input="${input%/}"
+        [[ "$input" =~ ^[A-Za-z0-9.-]+(:[0-9]+)?(/[a-z0-9._-]+)*$ ]] && break
+        echo "   ⚠️  格式不对（不支持带用户名密码的地址）"
+    done
+
+    if [[ "$scheme" == "http" ]]; then
+        use_http=y
+    elif [[ -z "$scheme" ]] && command -v curl &> /dev/null && ! api_alive "https://${input%%/*}/v2"; then
+        # 未写协议且 HTTPS 不通: 明文传输需用户明确同意
+        read -t 30 -r -p "   HTTPS 无法访问。改用不加密的 HTTP？仅限可信内网 (y/N): " use_http || true
+    fi
+
+    CACHE_MIRROR="$input"
+    case "$use_http" in
+        [yY][eE][sS]|[yY])
+            CACHE_HTTP="$input"
+            echo "   ⚠️  HTTP 不加密也不校验服务器身份，镜像内容可能被篡改，仅用于可信内网" ;;
+    esac
+}
+
 mask_host() {
     case "$1" in
         *.mirror.aliyuncs.com) echo "***.mirror.aliyuncs.com" ;;
@@ -63,14 +128,18 @@ registry_curl() {
 # 检查一个源能否提供镜像。结果写入 $3: "ok 清单digest 层digest token" 或 "fail 原因"
 probe_mirror() {
     local host="$1" repo="$2" out="$3" arch="$4"
-    local base="https://$1/v2" headers code auth realm service token="" digest body entries child layer
+    local base headers code auth realm service token="" digest body entries child layer wait=10
     local accept="Accept: application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json"
 
+    base="$(mirror_base "$host")"
+    repo="$(mirror_repo "$host" "$repo")"
+    # 缓存未命中时要先向上游取数据，多等一会
+    [[ "$host" != "$CACHE_MIRROR" ]] || wait=25
     headers="$(curl -s -D - -o /dev/null --connect-timeout 4 --max-time 6 "$base/")" || { echo "fail 无法连接" > "$out"; return; }
     auth="$(tr -d '\r' <<<"$headers" | grep -i '^www-authenticate:' | head -n1)"
     realm="$(sed -n 's/.*realm="\([^"]*\)".*/\1/p' <<<"$auth")"
     service="$(sed -n 's/.*service="\([^"]*\)".*/\1/p' <<<"$auth")"
-    if [[ "$realm" == https://* ]]; then
+    if [[ "$realm" == https://* || ( "$host" == "$CACHE_HTTP" && "$realm" == "http://${host%%/*}/"* ) ]]; then
         token="$(curl -s --max-time 6 -G "$realm" --data-urlencode "service=$service" \
             --data-urlencode "scope=repository:$repo:pull" | tr -d ' \n\r\t')"
         body="$token"
@@ -78,7 +147,7 @@ probe_mirror() {
         [[ -n "$token" ]] || token="$(sed -n 's/.*"access_token":"\([^"]*\)".*/\1/p' <<<"$body")"
     fi
 
-    code="$(registry_curl "$token" -o "$out.manifest" -w '%{http_code}' --max-time 10 -H "$accept" "$base/$repo/manifests/latest")"
+    code="$(registry_curl "$token" -o "$out.manifest" -w '%{http_code}' --max-time "$wait" -H "$accept" "$base/$repo/manifests/latest")"
     [[ "$code" == "200" ]] || { echo "fail 拉取清单返回 HTTP $code" > "$out"; return; }
     digest="$(sha256sum "$out.manifest" | cut -d' ' -f1)"
     body="$(tr -d ' \n\r\t' < "$out.manifest")"
@@ -89,7 +158,7 @@ probe_mirror() {
         child="$(grep "\"architecture\":\"$arch\"" <<<"$entries" | head -n1 \
             | grep -o '"digest":"sha256:[0-9a-f]*"' | head -n1 | cut -d'"' -f4)"
         [[ -n "$child" ]] || { echo "fail 没有 $arch 架构的镜像" > "$out"; return; }
-        body="$(registry_curl "$token" --max-time 10 -H "$accept" "$base/$repo/manifests/$child" | tr -d ' \n\r\t')"
+        body="$(registry_curl "$token" --max-time "$wait" -H "$accept" "$base/$repo/manifests/$child" | tr -d ' \n\r\t')"
     fi
 
     # 取最大的一层用于测速
@@ -121,11 +190,11 @@ rank_mirrors() {
 
     if [[ "${CHARON_SKIP_MIRROR_TEST:-}" == "1" ]] || ! command -v curl &> /dev/null; then
         echo "   ℹ️ 跳过测速（CHARON_SKIP_MIRROR_TEST=1 或没有 curl），使用默认顺序"
-        REGISTRY_MIRRORS=("${extra[@]}" "${REGISTRY_MIRRORS[@]}")
+        REGISTRY_MIRRORS=(${CACHE_MIRROR:+"$CACHE_MIRROR"} "${extra[@]}" "${REGISTRY_MIRRORS[@]}")
         return 0
     fi
 
-    for host in "${extra[@]}" "$HUB_HOST" "${REGISTRY_MIRRORS[@]}" "$TENCENT_MIRROR"; do
+    for host in ${CACHE_MIRROR:+"$CACHE_MIRROR"} "${extra[@]}" "$HUB_HOST" "${REGISTRY_MIRRORS[@]}" "$TENCENT_MIRROR"; do
         [[ " ${candidates[*]} " == *" $host "* ]] || candidates+=("$host")
     done
 
@@ -169,7 +238,7 @@ rank_mirrors() {
         fi
         # 下载超时也算数: 按已下载部分计算速度
         result="$(registry_curl "$token" -o /dev/null -r 0-3145727 --connect-timeout 4 --max-time "$limit" \
-            -w '%{http_code} %{speed_download} %{size_download}' "https://$host/v2/$repo/blobs/$layer" || true)"
+            -w '%{http_code} %{speed_download} %{size_download}' "$(mirror_base "$host")/$(mirror_repo "$host" "$repo")/blobs/$layer" || true)"
         read -r code speed size <<<"$result" || true
         speed="${speed%.*}"
         if [[ ( "$code" != "200" && "$code" != "206" ) || "${size%.*}" == "0" ]]; then
@@ -512,6 +581,7 @@ echo "   ✅ 允许绑定 80/443"
 echo ""
 echo "🌐 [3/8] 测速并配置 Podman 镜像源..."
 
+ask_cache
 rank_mirrors
 
 # 写入当前用户的 drop-in，不覆盖系统的 /etc/containers/registries.conf
@@ -526,6 +596,7 @@ mkdir -p "$(dirname "$MIRROR_CONF")"
     echo ''
     echo '[[registry.mirror]]'
     echo "location = \"$mirror\""
+    [[ "$mirror" != "$CACHE_HTTP" ]] || echo 'insecure = true'
   done
 } > "$MIRROR_CONF"
 
