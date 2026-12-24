@@ -16,7 +16,7 @@ CHARON_BASE_DIR="/opt/podman/charon-proxy"
 CHARON_ENV_FILE="$CHARON_BASE_DIR/charon-proxy.env"
 CHARON_SERVICE_NAME="charon-proxy"
 TIMEZONE="Asia/Shanghai"
-CHARON_IMAGE="docker.io/wikid82/charon:latest"
+CHARON_IMAGE="docker.io/styxworks/charon:latest"
 
 CURRENT_USER="$(whoami)"
 USER_UID="$(id -u)"

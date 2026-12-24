@@ -22,7 +22,7 @@ CHARON_ENV_FILE="$CHARON_BASE_DIR/charon-proxy.env"
 CHARON_SERVICE_NAME="charon-proxy"
 TIMEZONE="Asia/Shanghai"
 # 生产建议锁定具体版本（如 :0.40.7）而不是 :latest，避免自动升级引入回归
-CHARON_IMAGE="docker.io/wikid82/charon:latest"
+CHARON_IMAGE="docker.io/styxworks/charon:latest"
 
 REGISTRY_MIRRORS=(
     "docker.1ms.run"
