@@ -31,6 +31,10 @@ chmod +x install-podman-charon.sh
 ./install-podman-charon.sh
 ```
 
+When root is needed (installing packages, linger, sysctl) the script asks for your `sudo` password. If `sudo` is missing or your user may not use it, it asks for the root password through `su` instead.
+
+需要管理员权限时（装软件包、linger、sysctl），脚本会提示输入你的 `sudo` 密码；没有 `sudo` 或当前用户无权使用时，改用 `su` 提示输入 root 密码。
+
 Admin UI / 管理界面: `http://<server-ip>:8080`
 
 The script needs `apt` or `dnf`, and cgroup v2. It uses sudo only to install packages, set up subuid/subgid and linger, write `/etc/sysctl.d/99-charon.conf` (asks first; afterwards any local user can listen on ports 80 and up), create `/opt/podman/charon-proxy`, and remove an older system-level install (asks first). It does not change firewall rules: open 80/tcp, 443/tcp, 443/udp and 8080/tcp yourself.
