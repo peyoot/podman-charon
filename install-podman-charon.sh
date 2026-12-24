@@ -133,22 +133,22 @@ echo "   ✅ Lingering 已启用"
 echo ""
 echo "🌐 [3/8] 配置 Podman 国内镜像加速器..."
 
-sudo mkdir -p /etc/containers
+# 写入当前用户的 drop-in，不覆盖系统的 /etc/containers/registries.conf
+MIRROR_CONF="${XDG_CONFIG_HOME:-$HOME/.config}/containers/registries.conf.d/99-charon-mirrors.conf"
+mkdir -p "$(dirname "$MIRROR_CONF")"
 {
-  echo 'unqualified-search-registries = ["docker.io"]'
-  echo ''
+  echo '# 由 install-podman-charon.sh 生成'
   echo '[[registry]]'
   echo 'prefix = "docker.io"'
   echo 'location = "docker.io"'
-  echo ''
   for mirror in "${REGISTRY_MIRRORS[@]}"; do
+    echo ''
     echo '[[registry.mirror]]'
     echo "location = \"$mirror\""
-    echo ''
   done
-} | sudo tee /etc/containers/registries.conf > /dev/null
+} > "$MIRROR_CONF"
 
-echo "   ✅ 已配置镜像加速器"
+echo "   ✅ 已写入 $MIRROR_CONF"
 
 # ------------------------------------------------------------------------------
 # 4. 启用 Podman Socket (仅在启用容器发现时)
@@ -281,7 +281,8 @@ EOF
 
 # --- 8b. 根据 ENABLE_DISCOVERY 决定是否挂载 Podman socket ---
 if [[ "$ENABLE_DISCOVERY" == "true" ]]; then
-    PODMAN_SOCK_LINE="  -e ALLOW_DOCKER_SOCK_GID_0=true \\\\\n  -v $PODMAN_SOCK_PATH:/var/run/docker.sock:ro \\\\"
+    # 必须保持单行：这段内容会原样写进 ExecStart
+    PODMAN_SOCK_LINE="-e ALLOW_DOCKER_SOCK_GID_0=true -v $PODMAN_SOCK_PATH:/var/run/docker.sock:ro"
 else
     PODMAN_SOCK_LINE=""
 fi
@@ -305,7 +306,7 @@ Group=$CURRENT_USER
 CapabilityBoundingSet=CAP_NET_BIND_SERVICE
 AmbientCapabilities=CAP_NET_BIND_SERVICE
 
-ExecStart=/usr/bin/podman run --rm --name $CHARON_SERVICE_NAME --network=host --sdnotify=conmon --preserve-fds=1 --env-file $CHARON_ENV_FILE $PODMAN_SOCK_LINE -v $CHARON_BASE_DIR/charon-data:/app/data:U -e TZ=$TIMEZONE $CHARON_IMAGE
+ExecStart=/usr/bin/podman run --rm --replace --name $CHARON_SERVICE_NAME --network=host --sdnotify=conmon --preserve-fds=1 --env-file $CHARON_ENV_FILE $PODMAN_SOCK_LINE -v $CHARON_BASE_DIR/charon-data:/app/data:U -e TZ=$TIMEZONE $CHARON_IMAGE
 
 ExecStop=/usr/bin/podman stop -t 10 $CHARON_SERVICE_NAME
 Restart=on-failure
