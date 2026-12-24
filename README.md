@@ -132,3 +132,45 @@ Older versions of the rootless script also replaced `/etc/containers/registries.
 Copy `charon-proxy.env` and `charon-data/` to `/opt/podman/charon-proxy` on the new server, then run the script. Without the original `CHARON_ENCRYPTION_KEY`, encrypted data cannot be read.
 
 把 `charon-proxy.env` 和 `charon-data/` 复制到新机器的 `/opt/podman/charon-proxy`，再运行脚本。没有原来的 `CHARON_ENCRYPTION_KEY` 将无法解密数据。
+
+## Orthrus agent (other hosts) / Orthrus agent（其他主机）
+
+Run `install-orthrus-agent.sh` on an internal host so Charon can discover its containers. The agent connects out to Charon, so that host needs no inbound port.
+
+在内网主机上运行 `install-orthrus-agent.sh`，让 Charon 发现该主机的容器。agent 主动外连 Charon，该主机无需开放入站端口。
+
+> **Important:** the Orthrus tunnel carries only the Docker API (discovery), not website traffic. To proxy to a container on that host, Charon must still reach its published port (same LAN or a VPN).
+>
+> **注意：** Orthrus 隧道只承载 Docker API（容器发现），不转发网站流量。要反代该主机上的容器，Charon 仍需能访问其发布的端口（同一局域网或 VPN）。
+
+1. In Charon: **Hecate** → **Agent** → **Add Agent**; note the Agent ID and Auth Key. / 在 Charon 面板创建 agent，记下 Agent ID 和 Auth Key。
+2. Save the key on the internal host (it stays out of your shell history). / 在内网主机保存 key（不会进入命令历史）：
+
+```bash
+(umask 077; read -rsp 'Auth Key: ' k && printf '%s' "$k" > orthrus_auth_key)
+```
+
+3. Install, replacing the URL and Agent ID. / 安装（替换 URL 和 Agent ID）：
+
+```bash
+./install-orthrus-agent.sh --server-url wss://charon.example.com --agent-id 00000000-0000-0000-0000-000000000000 --auth-key-file orthrus_auth_key
+```
+
+Add `--dry-run` to see what would be done. The script keeps its own copy of the key, so you can delete `orthrus_auth_key` afterwards; to re-run the script you need a key file again. / 加 `--dry-run` 只预览。脚本会另存一份 key 副本，之后可删除 `orthrus_auth_key`；重跑脚本时需要再提供 key 文件。
+
+Uninstall (with `sudo` if you installed with `sudo`) / 卸载（用 `sudo` 安装的需用 `sudo`）：
+
+```bash
+./install-orthrus-agent.sh --uninstall
+```
+
+| Runtime / 运行时 | Supported / 支持 | Notes / 说明 |
+|---|---|---|
+| Docker (rootful) | yes / 支持 | user must be in the `docker` group, or use `sudo` / 用户需在 `docker` 组或用 `sudo` |
+| Podman rootful (`sudo`) | yes / 支持 | the socket is usually root:root, so the agent joins GID 0 / socket 通常属 root 组，agent 加入 GID 0 |
+| Podman rootless | Podman >= 4.3 | needs `systemctl --user enable --now podman.socket` / 需先启用用户级 socket |
+| Docker rootless | no / 不支持 | see the upstream guide / 见上游指南 |
+
+The agent is read-only by default; write access is enabled per agent in Charon. Re-running does not pull a newer image; use `--force` for that.
+
+agent 默认只读，写权限需在 Charon 侧按 agent 单独开启。重跑不会拉取新镜像，如需更新请加 `--force`。
