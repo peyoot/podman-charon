@@ -37,6 +37,10 @@ When root is needed (installing packages, linger, sysctl) the script asks for yo
 
 Admin UI / 管理界面: `http://<server-ip>:8080`
 
+Creating the first admin account needs the setup code from the log; both install scripts print it before they exit. A new code is issued on every restart until the account exists.
+
+首次创建管理员账户需要日志中的 setup code，两个安装脚本结束前会打印出来。账户创建之前，每次重启都会换新的 code。
+
 The script needs `apt` or `dnf`, and cgroup v2. It uses sudo only to install packages, set up subuid/subgid and linger, write `/etc/sysctl.d/99-charon.conf` (asks first; afterwards any local user can listen on ports 80 and up), create `/opt/podman/charon-proxy`, and remove an older system-level install (asks first). It does not change firewall rules: open 80/tcp, 443/tcp, 443/udp and 8080/tcp yourself.
 
 脚本需要 `apt` 或 `dnf`，以及 cgroup v2。sudo 仅用于：安装软件包、配置 subuid/subgid 和 linger、写入 `/etc/sysctl.d/99-charon.conf`（会先询问；之后本机任何用户都能监听 80 及以上端口）、创建 `/opt/podman/charon-proxy`、移除旧版系统级安装（会先询问）。脚本不改防火墙，请自行放行 80/tcp、443/tcp、443/udp、8080/tcp。

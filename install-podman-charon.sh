@@ -861,3 +861,47 @@ echo "🔍 常用命令："
 echo "   查看服务状态:  systemctl --user status $CHARON_SERVICE_NAME.service"
 echo "   查看容器状态:  podman ps -a --filter name=$CHARON_SERVICE_NAME"
 echo "   查看日志:      journalctl --user -u $CHARON_SERVICE_NAME.service -f"
+
+# ------------------------------------------------------------------------------
+# 首次部署时，创建管理员账户需要日志中的 setup code；在脚本结束前打印出来
+# 参数: 读取容器日志所用的 podman 命令
+# ------------------------------------------------------------------------------
+show_setup_code() {
+    local status="" code=""
+    echo ""
+    echo "⏳ 等待 Charon 就绪，检查是否需要创建管理员账户..."
+    for _ in {1..30}; do
+        status="$(curl -s --noproxy '*' --max-time 3 http://127.0.0.1:8080/api/v1/setup 2>/dev/null | tr -d ' \n' || true)"
+        if [[ "$status" == *'"setupRequired":false'* ]]; then
+            echo "✅ 管理员账户已存在，直接登录即可（不需要 setup code）"
+            return 0
+        fi
+        # 每次启动都会生成新的 code，只认当前容器日志里最后一条
+        code="$("$@" logs "$CHARON_SERVICE_NAME" 2>&1 \
+            | sed -n 's/.*Setup code: \([A-Z2-7]*\)\..*/\1/p' | tail -n 1 || true)"
+        if [[ -n "$code" ]] && { [[ -n "$status" ]] || ! command -v curl &> /dev/null; }; then
+            break
+        fi
+        sleep 2
+    done
+
+    echo "=========================================="
+    if [[ -n "$code" ]]; then
+        echo "🔑 创建管理员账户用的 Setup code:"
+        echo ""
+        echo "   $code"
+        echo ""
+        echo "   在管理界面创建账户时填入。服务重启后会换成新的 code。"
+    elif grep -q '^CHARON_SETUP_TOKEN=.' "$CHARON_ENV_FILE" 2>/dev/null \
+        || [[ "$status" == *'"setup_code_required":true'* ]]; then
+        echo "🔑 需要 setup code，但没有从日志中读到。"
+        echo "   若设置过 CHARON_SETUP_TOKEN，请使用它的值；否则执行:"
+        echo "   $* logs $CHARON_SERVICE_NAME 2>&1 | grep 'Setup code:'"
+    else
+        echo "ℹ️  暂时无法确认是否需要 setup code。如创建账户时要求填写，请执行:"
+        echo "   $* logs $CHARON_SERVICE_NAME 2>&1 | grep 'Setup code:'"
+    fi
+    echo "=========================================="
+}
+
+show_setup_code podman
