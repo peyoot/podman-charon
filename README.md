@@ -125,16 +125,20 @@ Both Charon install scripts test the registry sources on every run and configure
 
 两个 Charon 安装脚本每次运行都会测试镜像源，把通过的按下载速度从快到慢写入配置。候选：`docker.xuanyuan.me`、`docker.m.daocloud.io`、`docker.1ms.run`、`mirror.ccs.tencentyun.com`（仅腾讯云内网可访问）以及 Docker Hub 本身。拉不到 `styxworks/charon`，或 `latest` 与 Docker Hub 不一致的源会被淘汰；无法直连 Docker Hub 时跳过后一项校验并给出提示。测速通常只需几秒到十几秒，网络差时约 1 分钟。Orthrus 脚本不配置镜像源。
 
-If you run your own pull-through cache, answer `y` when asked and enter its address: `host[:port]`, optionally with a project path (`harbor.example.com/dockerhub`). It is speed-tested with the others, so it is used first only if it is the fastest. For a plain-HTTP cache write `http://...` (or confirm when asked); it is then written with `insecure = true`, so use it only on a trusted network. Caches that need a login are not supported. The answer is not remembered, so enter it on every run.
+Add your own sources with `CHARON_MIRRORS` (space-separated): a self-hosted pull-through cache, the Cloudflare relay below, or an Aliyun accelerator. Each entry is `[http://|https://]host[:port][/path]`. They are speed-tested with the others, so one is used first only if it is the fastest. An `http://` entry is written with `insecure = true`; use it only on a trusted network. Sources that need a login are not supported. Aliyun accelerator addresses are per account; Aliyun states they are only for use on Aliyun products and no longer sync the newest images.
 
-如果你有自建的 pull-through cache，询问时输入 `y` 再填地址：`主机[:端口]`，可带项目路径（`harbor.example.com/dockerhub`）。它和其他源一起测速，最快时才排在最前。纯 HTTP 的缓存请写 `http://...`（或在询问时确认），配置中会带 `insecure = true`，仅用于可信内网。不支持需要登录的缓存。该设置不会被记住，每次运行都要重新输入。
-
-Aliyun accelerator addresses are per account. Pass yours with `CHARON_MIRRORS` (space-separated host names; replace `your-id`). Aliyun states that the accelerator is only for use on Aliyun products and no longer syncs the newest images. The setting is not remembered, so pass it on every run.
-
-阿里云加速地址按账号分配，用 `CHARON_MIRRORS` 传入（空格分隔的主机名，把 `your-id` 换成你的）。阿里云声明该加速器仅限阿里云产品使用，且不再同步最新镜像。该设置不会被记住，每次运行都要带上。
+用 `CHARON_MIRRORS`（空格分隔）添加自己的源：自建 pull-through cache、下面的 Cloudflare 中继或阿里云加速地址。每项格式为 `[http://|https://]主机[:端口][/路径]`。它们和其他源一起测速，最快时才排在最前。`http://` 的源会写入 `insecure = true`，仅用于可信内网。不支持需要登录的源。阿里云加速地址按账号分配，阿里云声明其仅限阿里云产品使用，且不再同步最新镜像。
 
 ```bash
-CHARON_MIRRORS="your-id.mirror.aliyuncs.com" ./install-podman-charon.sh
+CHARON_MIRRORS="your-id.mirror.aliyuncs.com http://192.168.1.10:5000" ./install-podman-charon.sh
+```
+
+To keep settings between runs, put them in `.env` next to the scripts. The scripts read only the variables listed in [`env.example`](env.example); variables set on the command line win. `.env` is ignored by git.
+
+要保留设置，可写入脚本同目录的 `.env`。脚本只读取 [`env.example`](env.example) 中列出的变量，命令行里设置的优先。`.env` 不会被 git 提交。
+
+```bash
+cp env.example .env && chmod 600 .env
 ```
 
 Skip the test and use the default order / 跳过测速、使用默认顺序：
@@ -147,9 +151,19 @@ The rootful script takes the same two variables. / rootful 脚本支持同样的
 
 ### Cloudflare Workers relay / 自建中继
 
-[`worker.js`](worker.js) relays Docker Hub through Cloudflare Workers (it does not cache). Deploy it, set `ALLOW_CIDRS` to the public addresses of your servers (IPv4 and IPv6; it is required, and with it empty every request is refused). The relay is pull only. After deploying, answer `y` to the install script's cache question and enter `https://your-domain`. `workers.dev` may be unreachable from some networks, so bind your own domain.
+[`worker.js`](worker.js) relays Docker Hub through Cloudflare Workers (it does not cache). It is pull only and serves only the addresses in `ALLOW_CIDRS`. To deploy it through the API, fill in the `CLOUDFLARE_*` variables in `.env`, then run the script below; it asks before replacing a Worker with the same name. `workers.dev` may be unreachable from some networks, so bind your own domain. You can also paste `worker.js` into the dashboard and set `ALLOW_CIDRS` yourself.
 
-[`worker.js`](worker.js) 通过 Cloudflare Workers 中继 Docker Hub（不做缓存）。部署后把 `ALLOW_CIDRS` 设为你服务器的公网地址（支持 IPv4 和 IPv6；必须设置，留空时拒绝所有请求）。中继只支持拉取，安装时对缓存询问答 `y`，填 `https://你的域名`。部分网络访问不了 `workers.dev`，建议绑定自有域名。
+[`worker.js`](worker.js) 通过 Cloudflare Workers 中继 Docker Hub（不做缓存），只支持拉取，且只服务 `ALLOW_CIDRS` 中的地址。用 API 部署：在 `.env` 中填写 `CLOUDFLARE_*` 变量后运行下面的脚本；覆盖同名 Worker 前会询问。部分网络访问不了 `workers.dev`，建议绑定自有域名。也可以手动把 `worker.js` 粘贴到控制台并自行设置 `ALLOW_CIDRS`。
+
+```bash
+./deploy-worker.sh --dry-run
+```
+
+```bash
+./deploy-worker.sh
+```
+
+Then pass the address to the install script / 然后把地址交给安装脚本：`CHARON_MIRRORS="https://relay.example.com"`
 
 ## Upgrading from the old image / 从旧镜像升级
 

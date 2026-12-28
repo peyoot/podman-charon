@@ -12,6 +12,29 @@
 #
 set -euo pipefail
 
+# 读取脚本同目录的 .env（参考 env.example）。只解析下列变量，不执行文件内容；
+# 命令行里已设置的环境变量优先
+load_dotenv() {
+    local file line key value keys=" ORTHRUS_IMAGE "
+    file="$(dirname "${BASH_SOURCE[0]}")/.env"
+    [[ -f "$file" && -r "$file" ]] || return 0
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        line="${line%$'\r'}"
+        [[ "$line" =~ ^[[:space:]]*(export[[:space:]]+)?([A-Z_][A-Z0-9_]*)=(.*)$ ]] || continue
+        key="${BASH_REMATCH[2]}"
+        value="${BASH_REMATCH[3]}"
+        [[ "$keys" == *" $key "* && -z "${!key+x}" ]] || continue
+        if [[ "$value" == \"*\" || "$value" == \'*\' ]]; then
+            value="${value:1:-1}"
+        else
+            value="${value%%[[:space:]]#*}"
+            value="${value%"${value##*[![:space:]]}"}"
+        fi
+        export "$key=$value"
+    done < "$file"
+}
+load_dotenv
+
 SCRIPT_VERSION="0.1.0"
 IMAGE="${ORTHRUS_IMAGE:-docker.io/styxworks/orthrus:latest}"
 AGENT_UID=65532 # 镜像默认的非 root 用户

@@ -1,6 +1,6 @@
 // worker.js —— Cloudflare Workers 上的 Docker Hub 只读中继（带 CIDR 白名单）
 //
-// 部署: 粘贴到 Workers（Pages 项目中需改名为 _worker.js）。
+// 部署: 运行 ./deploy-worker.sh，或手动粘贴到 Workers（Pages 项目中需改名为 _worker.js）。
 // 变量: ALLOW_CIDRS  逗号分隔，支持 IPv4 和 IPv6，如 "203.0.113.0/24,2001:db8::/32"
 //       必须设置，留空时拒绝所有请求。
 // 它只做拉取转发（GET/HEAD），不支持 push，也不缓存镜像。
