@@ -145,6 +145,12 @@ CHARON_SKIP_MIRROR_TEST=1 ./install-podman-charon.sh
 
 The rootful script takes the same two variables. / rootful 脚本支持同样的两个变量。
 
+### Cloudflare Workers relay / 自建中继
+
+[`worker.js`](worker.js) relays Docker Hub through Cloudflare Workers (it does not cache). Deploy it, set `ALLOW_CIDRS` to the public addresses of your servers (IPv4 and IPv6; it is required, and with it empty every request is refused). The relay is pull only. After deploying, answer `y` to the install script's cache question and enter `https://your-domain`. `workers.dev` may be unreachable from some networks, so bind your own domain.
+
+[`worker.js`](worker.js) 通过 Cloudflare Workers 中继 Docker Hub（不做缓存）。部署后把 `ALLOW_CIDRS` 设为你服务器的公网地址（支持 IPv4 和 IPv6；必须设置，留空时拒绝所有请求）。中继只支持拉取，安装时对缓存询问答 `y`，填 `https://你的域名`。部分网络访问不了 `workers.dev`，建议绑定自有域名。
+
 ## Upgrading from the old image / 从旧镜像升级
 
 Back up first, then run the same script you installed with. Keys and data in `/opt/podman/charon-proxy` are kept. If the service is already running, answer `y` when asked to restart, otherwise the old container keeps running.
