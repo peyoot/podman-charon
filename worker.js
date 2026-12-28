@@ -1,13 +1,23 @@
-// worker.js —— Cloudflare Workers 上的 Docker Hub 中继（带可选 CIDR 白名单）
+// worker.js —— Cloudflare Workers 上的 Docker Hub 只读中继（带 CIDR 白名单）
 //
 // 部署: 粘贴到 Workers（Pages 项目中需改名为 _worker.js）。
 // 变量: ALLOW_CIDRS  逗号分隔，支持 IPv4 和 IPv6，如 "203.0.113.0/24,2001:db8::/32"
-//       留空表示不限制来源，任何人都能使用你的中继。
-// 它只做转发，不缓存镜像。
+//       必须设置，留空时拒绝所有请求。
+// 它只做拉取转发（GET/HEAD），不支持 push，也不缓存镜像。
 
 const HUB = 'https://registry-1.docker.io'
 const AUTH = 'https://auth.docker.io'
 const MAX_REDIRECTS = 5
+
+// 允许代为跟随的重定向目标。Docker 更换 CDN 时需要在这里添加
+function isAllowedRedirect(target) {
+  const host = target.hostname
+  return target.protocol === 'https:' && (
+    host === new URL(HUB).hostname ||
+    host === 'production.cloudfront.docker.com' ||
+    host === 'production.cloudflare.docker.com' ||
+    /^docker-images-prod\.[0-9a-z]+\.r2\.cloudflarestorage\.com$/.test(host))
+}
 
 // 非仓库请求返回的占位页
 const FAKE_PAGE = `<!DOCTYPE html><html><head><title>Welcome to nginx!</title></head>
@@ -51,23 +61,34 @@ function parseIP(ip) {
   return ip.includes(':') ? parseIPv6(ip) : parseIPv4(ip)
 }
 
+// ::ffff:a.b.c.d 按 IPv4 处理；len 为对应写法的前缀长度
+function unmap(addr, len) {
+  if (addr.bits === 128 && addr.n >> 32n === 0xffffn && len >= 96) {
+    return [{ bits: 32, n: addr.n & 0xffffffffn }, len - 96]
+  }
+  return [addr, len]
+}
+
 function inCIDR(ip, cidr) {
   const [net, len] = cidr.split('/')
-  const a = parseIP(ip)
-  const b = parseIP(net)
-  if (!a || !b || a.bits !== b.bits) return false
-  const bits = len === undefined ? a.bits : /^\d+$/.test(len) ? +len : -1
-  if (bits < 0 || bits > a.bits) return false
+  let a = parseIP(ip)
+  let b = parseIP(net)
+  if (!a || !b) return false
+  let bits = len === undefined ? b.bits : /^\d+$/.test(len) ? +len : -1
+  if (bits < 0 || bits > b.bits) return false
+  ;[a] = unmap(a, a.bits)
+  ;[b, bits] = unmap(b, bits)
+  if (a.bits !== b.bits) return false
   const shift = BigInt(a.bits - bits)
   return (a.n >> shift) === (b.n >> shift)
 }
 
 // ---------------------------------------------------------------- 转发
-// 去掉 Cloudflare 和代理链添加的请求头
+// 去掉 Cloudflare 和代理链添加的请求头，以及 Cookie
 function upstreamHeaders(request) {
   const headers = new Headers(request.headers)
   for (const name of [...headers.keys()]) {
-    if (name === 'host' || name.startsWith('cf-') || name.startsWith('x-forwarded-') || name === 'x-real-ip') {
+    if (name === 'host' || name === 'cookie' || name.startsWith('cf-') || name.startsWith('x-forwarded-') || name === 'x-real-ip') {
       headers.delete(name)
     }
   }
@@ -92,21 +113,26 @@ async function handleToken(request, url) {
 async function handleRegistry(request, url) {
   // 只有一段的仓库名（如 nginx）才补 library/；styxworks/charon 保持原样
   const path = url.pathname.replace(/^\/v2\/([^/]+)\/(manifests|blobs|tags)\//, '/v2/library/$1/$2/')
-  const readOnly = request.method === 'GET' || request.method === 'HEAD'
+  // 只读中继: 拒绝 push、删除等写操作
+  if (request.method !== 'GET' && request.method !== 'HEAD') {
+    return new Response('Method Not Allowed: pull only\n', { status: 405, headers: { Allow: 'GET, HEAD' } })
+  }
 
   let target = new URL(path + url.search, HUB)
   let upstream = await fetch(target, {
     method: request.method,
     headers: upstreamHeaders(request),
-    body: readOnly ? undefined : request.body,
     redirect: 'manual'
   })
 
   // 镜像层会重定向到 Hub 的 CDN。由 Worker 代为下载，客户端不必能直连 CDN
-  for (let i = 0; readOnly && i < MAX_REDIRECTS; i++) {
+  for (let i = 0; i < MAX_REDIRECTS; i++) {
     const location = upstream.headers.get('location')
     if (![301, 302, 303, 307, 308].includes(upstream.status) || !location) break
     target = new URL(location, target)
+    if (!isAllowedRedirect(target)) {
+      return new Response(`Bad Gateway: redirect to ${target.hostname} is not allowed\n`, { status: 502 })
+    }
     // CDN 使用签名链接，带上 Authorization 会被拒绝
     const headers = upstreamHeaders(request)
     headers.delete('authorization')
@@ -130,11 +156,12 @@ export default {
 
     // 来源限制。只信任 CF-Connecting-IP，X-Forwarded-For 可以伪造
     const allowList = (env.ALLOW_CIDRS || '').split(',').map(s => s.trim()).filter(Boolean)
-    if (allowList.length > 0) {
-      const clientIP = request.headers.get('CF-Connecting-IP') || ''
-      if (!allowList.some(cidr => inCIDR(clientIP, cidr))) {
-        return new Response(`Forbidden: ${clientIP} is not in ALLOW_CIDRS\n`, { status: 403 })
-      }
+    if (allowList.length === 0) {
+      return new Response('Forbidden: ALLOW_CIDRS not configured\n', { status: 403 })
+    }
+    const clientIP = request.headers.get('CF-Connecting-IP') || ''
+    if (!allowList.some(cidr => inCIDR(clientIP, cidr))) {
+      return new Response(`Forbidden: ${clientIP} is not in ALLOW_CIDRS\n`, { status: 403 })
     }
 
     if (url.pathname === '/token') return handleToken(request, url)
