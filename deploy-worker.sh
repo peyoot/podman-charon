@@ -1,0 +1,143 @@
+#!/bin/bash
+#
+# 通过 Cloudflare API 部署 worker.js（Docker Hub 只读中继）
+# 用法: ./deploy-worker.sh [--dry-run] [--force]
+# 参数从脚本同目录的 .env 或环境变量读取，见 env.example
+#
+set -euo pipefail
+
+# 读取脚本同目录的 .env。只解析下列变量，不执行文件内容；
+# 命令行里已设置的环境变量优先
+load_dotenv() {
+    local file line key value
+    local keys=" CLOUDFLARE_API_TOKEN CLOUDFLARE_ACCOUNT_ID CLOUDFLARE_WORKER_NAME CLOUDFLARE_ALLOW_CIDRS CLOUDFLARE_CUSTOM_DOMAIN CLOUDFLARE_ZONE_ID "
+    file="$SCRIPT_DIR/.env"
+    [[ -f "$file" && -r "$file" ]] || return 0
+    if [[ -n "$(find "$file" -perm /077 2>/dev/null)" ]]; then
+        echo "⚠️  $file 可被其他用户读取，建议执行: chmod 600 $file"
+    fi
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        line="${line%$'\r'}"
+        [[ "$line" =~ ^[[:space:]]*(export[[:space:]]+)?([A-Z_][A-Z0-9_]*)=(.*)$ ]] || continue
+        key="${BASH_REMATCH[2]}"
+        value="${BASH_REMATCH[3]}"
+        [[ "$keys" == *" $key "* && -z "${!key+x}" ]] || continue
+        if [[ "$value" == \"*\" || "$value" == \'*\' ]]; then
+            value="${value:1:-1}"
+        else
+            value="${value%%[[:space:]]#*}"
+            value="${value%"${value##*[![:space:]]}"}"
+        fi
+        export "$key=$value"
+    done < "$file"
+}
+
+die() {
+    echo "❌ $*" >&2
+    exit 1
+}
+
+# 调用 Cloudflare API。token 经 stdin 传给 curl，不出现在进程列表
+# 成功返回 0；响应体存入 CF_BODY（已去掉空白），状态码存入 CF_CODE
+cf_api() {
+    local method="$1" path="$2" response
+    shift 2
+    response="$(printf 'Authorization: Bearer %s\n' "$CLOUDFLARE_API_TOKEN" \
+        | curl -sS -H @- --connect-timeout 10 --max-time 60 -X "$method" -w '\n%{http_code}' "$@" \
+            "https://api.cloudflare.com/client/v4/accounts/$CLOUDFLARE_ACCOUNT_ID$path")" \
+        || die "无法连接 Cloudflare API"
+    CF_CODE="${response##*$'\n'}"
+    CF_BODY="$(tr -d ' \n\r\t' <<<"${response%$'\n'*}")"
+    [[ "$CF_CODE" == 2* && "$CF_BODY" == *'"success":true'* ]]
+}
+
+cf_fail() {
+    die "$1 失败 (HTTP $CF_CODE): $CF_BODY"
+}
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+DRY_RUN=false
+FORCE=false
+for arg in "$@"; do
+    case "$arg" in
+        --dry-run) DRY_RUN=true ;;
+        --force) FORCE=true ;;
+        -h|--help)
+            echo "用法: $0 [--dry-run] [--force]"
+            echo "  --dry-run  只检查参数并打印要做的事，不访问 Cloudflare"
+            echo "  --force    同名 Worker 已存在时不询问，直接覆盖"
+            echo "参数见 env.example"
+            exit 0 ;;
+        *) die "未知参数: $arg" ;;
+    esac
+done
+
+load_dotenv
+
+CLOUDFLARE_API_TOKEN="${CLOUDFLARE_API_TOKEN:-}"
+CLOUDFLARE_ACCOUNT_ID="${CLOUDFLARE_ACCOUNT_ID:-}"
+CLOUDFLARE_WORKER_NAME="${CLOUDFLARE_WORKER_NAME:-charon-hub-relay}"
+CLOUDFLARE_ALLOW_CIDRS="${CLOUDFLARE_ALLOW_CIDRS:-}"
+CLOUDFLARE_CUSTOM_DOMAIN="${CLOUDFLARE_CUSTOM_DOMAIN:-}"
+CLOUDFLARE_ZONE_ID="${CLOUDFLARE_ZONE_ID:-}"
+
+[[ -n "$CLOUDFLARE_API_TOKEN" ]] || die "缺少 CLOUDFLARE_API_TOKEN（见 env.example）"
+[[ "$CLOUDFLARE_ACCOUNT_ID" =~ ^[0-9a-f]{32}$ ]] || die "CLOUDFLARE_ACCOUNT_ID 应为 32 位十六进制"
+[[ "$CLOUDFLARE_WORKER_NAME" =~ ^[a-z0-9_][a-z0-9_-]*$ ]] || die "CLOUDFLARE_WORKER_NAME 只能用小写字母、数字、- 和 _"
+ALLOW_CIDRS="${CLOUDFLARE_ALLOW_CIDRS//[[:space:]]/}"
+[[ -n "$ALLOW_CIDRS" ]] || die "缺少 CLOUDFLARE_ALLOW_CIDRS（留空时中继拒绝所有请求）"
+[[ "$ALLOW_CIDRS" =~ ^[0-9A-Fa-f.:/,]+$ ]] || die "CLOUDFLARE_ALLOW_CIDRS 应为逗号分隔的 IP 或 CIDR"
+if [[ -n "$CLOUDFLARE_CUSTOM_DOMAIN" ]]; then
+    [[ "$CLOUDFLARE_CUSTOM_DOMAIN" =~ ^[A-Za-z0-9.-]+$ ]] || die "CLOUDFLARE_CUSTOM_DOMAIN 只填域名，不带 https://"
+    [[ "$CLOUDFLARE_ZONE_ID" =~ ^[0-9a-f]{32}$ ]] || die "使用自定义域名时需要 CLOUDFLARE_ZONE_ID"
+fi
+[[ -f "$SCRIPT_DIR/worker.js" ]] || die "找不到 $SCRIPT_DIR/worker.js"
+command -v curl &> /dev/null || die "需要 curl"
+
+echo "Worker:      $CLOUDFLARE_WORKER_NAME"
+echo "ALLOW_CIDRS: $ALLOW_CIDRS"
+echo "访问入口:    ${CLOUDFLARE_CUSTOM_DOMAIN:-workers.dev 子域名}"
+if [[ "$DRY_RUN" == "true" ]]; then
+    echo "（dry-run: 未访问 Cloudflare）"
+    exit 0
+fi
+
+# 覆盖已有的同名 Worker 前先确认
+cf_api GET /workers/scripts || cf_fail "读取 Worker 列表"
+if [[ "$CF_BODY" == *"\"id\":\"$CLOUDFLARE_WORKER_NAME\""* && "$FORCE" != "true" ]]; then
+    echo "⚠️  账户中已有同名 Worker。覆盖会替换它的代码和变量。"
+    ANSWER=""
+    read -t 30 -r -p "   继续？(y/N): " ANSWER || true
+    [[ "$ANSWER" =~ ^[yY]([eE][sS])?$ ]] || die "已取消，未做修改"
+fi
+
+tmp="$(mktemp)"
+trap 'rm -f "$tmp"' EXIT
+printf '{"main_module":"worker.js","compatibility_date":"2026-12-01","bindings":[{"type":"plain_text","name":"ALLOW_CIDRS","text":"%s"}]}' \
+    "$ALLOW_CIDRS" > "$tmp"
+
+echo "⏳ 上传 worker.js..."
+cf_api PUT "/workers/scripts/$CLOUDFLARE_WORKER_NAME" \
+    -F "metadata=@$tmp;type=application/json" \
+    -F "worker.js=@\"$SCRIPT_DIR/worker.js\";filename=worker.js;type=application/javascript+module" \
+    || cf_fail "上传"
+
+if [[ -n "$CLOUDFLARE_CUSTOM_DOMAIN" ]]; then
+    echo "⏳ 绑定自定义域名..."
+    cf_api PUT /workers/domains -H 'Content-Type: application/json' --data \
+        "{\"hostname\":\"$CLOUDFLARE_CUSTOM_DOMAIN\",\"service\":\"$CLOUDFLARE_WORKER_NAME\",\"zone_id\":\"$CLOUDFLARE_ZONE_ID\",\"enabled\":true}" \
+        || cf_fail "绑定域名（代码已上传）"
+    URL="https://$CLOUDFLARE_CUSTOM_DOMAIN"
+else
+    cf_api POST "/workers/scripts/$CLOUDFLARE_WORKER_NAME/subdomain" \
+        -H 'Content-Type: application/json' --data '{"enabled":true}' \
+        || cf_fail "启用 workers.dev（代码已上传）"
+    subdomain=""
+    if cf_api GET /workers/subdomain; then
+        subdomain="$(sed -n 's/.*"subdomain":"\([^"]*\)".*/\1/p' <<<"$CF_BODY")"
+    fi
+    URL="https://$CLOUDFLARE_WORKER_NAME.${subdomain:-<你的子域名>}.workers.dev"
+fi
+
+echo "✅ 部署完成: $URL"
+echo "   安装 Charon 时使用: CHARON_MIRRORS=\"$URL\""

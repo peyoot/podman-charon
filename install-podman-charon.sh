@@ -15,6 +15,29 @@
 
 set -euo pipefail
 
+# 读取脚本同目录的 .env（参考 env.example）。只解析下列变量，不执行文件内容；
+# 命令行里已设置的环境变量优先
+load_dotenv() {
+    local file line key value keys=" CHARON_MIRRORS CHARON_SKIP_MIRROR_TEST "
+    file="$(dirname "${BASH_SOURCE[0]}")/.env"
+    [[ -f "$file" && -r "$file" ]] || return 0
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        line="${line%$'\r'}"
+        [[ "$line" =~ ^[[:space:]]*(export[[:space:]]+)?([A-Z_][A-Z0-9_]*)=(.*)$ ]] || continue
+        key="${BASH_REMATCH[2]}"
+        value="${BASH_REMATCH[3]}"
+        [[ "$keys" == *" $key "* && -z "${!key+x}" ]] || continue
+        if [[ "$value" == \"*\" || "$value" == \'*\' ]]; then
+            value="${value:1:-1}"
+        else
+            value="${value%%[[:space:]]#*}"
+            value="${value%"${value##*[![:space:]]}"}"
+        fi
+        export "$key=$value"
+    done < "$file"
+}
+load_dotenv
+
 # ==============================================================================
 # 🎯 配置区域
 # ==============================================================================
@@ -43,14 +66,17 @@ HUB_HOST="registry-1.docker.io"
 # 仅腾讯云内网可访问，其他环境探测失败属正常
 TENCENT_MIRROR="mirror.ccs.tencentyun.com"
 
-# 自建缓存（pull-through cache）。CACHE_HTTP 非空表示该源走纯 HTTP
-CACHE_MIRROR=""
-CACHE_HTTP=""
+# CHARON_MIRRORS 条目: [http://|https://]host[:port][/path]
+# HTTP_MIRRORS 记录走纯 HTTP 的源，USER_MIRRORS 记录用户提供的源
+HTTP_MIRRORS=""
+USER_MIRRORS=""
+
+is_http_mirror() { [[ " $HTTP_MIRRORS " == *" $1 "* ]]; }
 
 # 源的 API 根地址。location 可带项目路径: host[:port][/path]
 mirror_base() {
     local hostport="${1%%/*}" scheme=https
-    [[ "$1" != "$CACHE_HTTP" ]] || scheme=http
+    ! is_http_mirror "$1" || scheme=http
     echo "$scheme://$hostport/v2"
 }
 
@@ -59,53 +85,6 @@ mirror_repo() {
     local prefix="${1#"$hostport"}"
     prefix="${prefix#/}"
     echo "${prefix:+$prefix/}$2"
-}
-
-# 仓库 API 是否有响应（401 表示需要取 token，也算正常）
-api_alive() {
-    local code
-    code="$(curl -s -o /dev/null -w '%{http_code}' --connect-timeout 4 --max-time 6 "$1/" || true)"
-    [[ "$code" == "200" || "$code" == "401" ]]
-}
-
-ask_cache() {
-    local answer="" input="" scheme="" use_http=""
-    CACHE_MIRROR=""
-    CACHE_HTTP=""
-    echo ""
-    read -t 15 -r -p "   是否使用自建的 pull-through cache？(y/N) [15秒后默认 N]: " answer || true
-    case "$answer" in
-        [yY][eE][sS]|[yY]) ;;
-        *) return 0 ;;
-    esac
-
-    while true; do
-        input=""
-        read -r -p "   缓存的网址或 IP（如 192.168.1.10:5000、http://10.0.0.2:5000、harbor.example.com/dockerhub；直接回车放弃）: " input || true
-        [[ -n "$input" ]] || { echo "   ℹ️ 未使用自建缓存"; return 0; }
-        scheme=""
-        case "$input" in
-            http://*)  scheme=http;  input="${input#http://}" ;;
-            https://*) scheme=https; input="${input#https://}" ;;
-        esac
-        input="${input%/}"
-        [[ "$input" =~ ^[A-Za-z0-9.-]+(:[0-9]+)?(/[a-z0-9._-]+)*$ ]] && break
-        echo "   ⚠️  格式不对（不支持带用户名密码的地址）"
-    done
-
-    if [[ "$scheme" == "http" ]]; then
-        use_http=y
-    elif [[ -z "$scheme" ]] && command -v curl &> /dev/null && ! api_alive "https://${input%%/*}/v2"; then
-        # 未写协议且 HTTPS 不通: 明文传输需用户明确同意
-        read -t 30 -r -p "   HTTPS 无法访问。改用不加密的 HTTP？仅限可信内网 (y/N): " use_http || true
-    fi
-
-    CACHE_MIRROR="$input"
-    case "$use_http" in
-        [yY][eE][sS]|[yY])
-            CACHE_HTTP="$input"
-            echo "   ⚠️  HTTP 不加密也不校验服务器身份，镜像内容可能被篡改，仅用于可信内网" ;;
-    esac
 }
 
 mask_host() {
@@ -133,13 +112,13 @@ probe_mirror() {
 
     base="$(mirror_base "$host")"
     repo="$(mirror_repo "$host" "$repo")"
-    # 缓存未命中时要先向上游取数据，多等一会
-    [[ "$host" != "$CACHE_MIRROR" ]] || wait=25
+    # 自建缓存未命中时要先向上游取数据，多等一会
+    [[ " $USER_MIRRORS " != *" $host "* ]] || wait=25
     headers="$(curl -s -D - -o /dev/null --connect-timeout 4 --max-time 6 "$base/")" || { echo "fail 无法连接" > "$out"; return; }
     auth="$(tr -d '\r' <<<"$headers" | grep -i '^www-authenticate:' | head -n1)"
     realm="$(sed -n 's/.*realm="\([^"]*\)".*/\1/p' <<<"$auth")"
     service="$(sed -n 's/.*service="\([^"]*\)".*/\1/p' <<<"$auth")"
-    if [[ "$realm" == https://* || ( "$host" == "$CACHE_HTTP" && "$realm" == "http://${host%%/*}/"* ) ]]; then
+    if [[ "$realm" == https://* ]] || { is_http_mirror "$host" && [[ "$realm" == "http://${host%%/*}/"* ]]; }; then
         token="$(curl -s --max-time 6 -G "$realm" --data-urlencode "service=$service" \
             --data-urlencode "scope=repository:$repo:pull" | tr -d ' \n\r\t')"
         body="$token"
@@ -174,27 +153,37 @@ rank_mirrors() {
     local repo="${CHARON_IMAGE#docker.io/}"
     repo="${repo%:*}"
     local -a extra=() candidates=() passed=()
-    local host h arch tmp status digest layer token hub_digest="" result code speed size limit i
+    local host h plain arch tmp status digest layer token hub_digest="" result code speed size limit i
 
+    HTTP_MIRRORS=""
     read -r -a extra <<<"${CHARON_MIRRORS:-}"
     for i in "${!extra[@]}"; do
-        h="${extra[$i]#https://}"
+        h="${extra[$i]}"
+        plain=false
+        [[ "$h" != http://* ]] || plain=true
+        h="${h#http://}"
+        h="${h#https://}"
         h="${h%/}"
-        if [[ "$h" =~ ^[A-Za-z0-9.-]+(:[0-9]+)?$ ]]; then
-            extra[i]="$h"
-        else
-            echo "   ⚠️  忽略 CHARON_MIRRORS 中格式不对的一项（应为主机名）"
+        if [[ ! "$h" =~ ^[A-Za-z0-9.-]+(:[0-9]+)?(/[a-z0-9._-]+)*$ ]]; then
+            echo "   ⚠️  忽略 CHARON_MIRRORS 中格式不对的一项（应为 主机[:端口][/路径]，不支持账号密码）"
             unset 'extra[i]'
+            continue
+        fi
+        extra[i]="$h"
+        if [[ "$plain" == "true" ]]; then
+            HTTP_MIRRORS="$HTTP_MIRRORS $h"
+            echo "   ⚠️  $h 使用 HTTP: 不加密也不校验服务器身份，仅用于可信内网"
         fi
     done
+    USER_MIRRORS="${extra[*]}"
 
     if [[ "${CHARON_SKIP_MIRROR_TEST:-}" == "1" ]] || ! command -v curl &> /dev/null; then
         echo "   ℹ️ 跳过测速（CHARON_SKIP_MIRROR_TEST=1 或没有 curl），使用默认顺序"
-        REGISTRY_MIRRORS=(${CACHE_MIRROR:+"$CACHE_MIRROR"} "${extra[@]}" "${REGISTRY_MIRRORS[@]}")
+        REGISTRY_MIRRORS=("${extra[@]}" "${REGISTRY_MIRRORS[@]}")
         return 0
     fi
 
-    for host in ${CACHE_MIRROR:+"$CACHE_MIRROR"} "${extra[@]}" "$HUB_HOST" "${REGISTRY_MIRRORS[@]}" "$TENCENT_MIRROR"; do
+    for host in "${extra[@]}" "$HUB_HOST" "${REGISTRY_MIRRORS[@]}" "$TENCENT_MIRROR"; do
         [[ " ${candidates[*]} " == *" $host "* ]] || candidates+=("$host")
     done
 
@@ -581,7 +570,6 @@ echo "   ✅ 允许绑定 80/443"
 echo ""
 echo "🌐 [3/8] 测速并配置 Podman 镜像源..."
 
-ask_cache
 rank_mirrors
 
 # 写入当前用户的 drop-in，不覆盖系统的 /etc/containers/registries.conf
@@ -596,7 +584,7 @@ mkdir -p "$(dirname "$MIRROR_CONF")"
     echo ''
     echo '[[registry.mirror]]'
     echo "location = \"$mirror\""
-    [[ "$mirror" != "$CACHE_HTTP" ]] || echo 'insecure = true'
+    ! is_http_mirror "$mirror" || echo 'insecure = true'
   done
 } > "$MIRROR_CONF"
 
