@@ -1,0 +1,145 @@
+// worker.js —— Cloudflare Workers 上的 Docker Hub 中继（带可选 CIDR 白名单）
+//
+// 部署: 粘贴到 Workers（Pages 项目中需改名为 _worker.js）。
+// 变量: ALLOW_CIDRS  逗号分隔，支持 IPv4 和 IPv6，如 "203.0.113.0/24,2001:db8::/32"
+//       留空表示不限制来源，任何人都能使用你的中继。
+// 它只做转发，不缓存镜像。
+
+const HUB = 'https://registry-1.docker.io'
+const AUTH = 'https://auth.docker.io'
+const MAX_REDIRECTS = 5
+
+// 非仓库请求返回的占位页
+const FAKE_PAGE = `<!DOCTYPE html><html><head><title>Welcome to nginx!</title></head>
+<body><h1>Welcome to nginx!</h1></body></html>`
+
+// ---------------------------------------------------------------- CIDR
+function parseIPv4(ip) {
+  const parts = ip.split('.')
+  if (parts.length !== 4) return null
+  let n = 0n
+  for (const p of parts) {
+    if (!/^\d{1,3}$/.test(p) || +p > 255) return null
+    n = (n << 8n) | BigInt(p)
+  }
+  return { bits: 32, n }
+}
+
+function parseIPv6(ip) {
+  // 末尾的 IPv4 写法（::ffff:1.2.3.4）先换成两个十六进制段
+  const tail = ip.match(/^(.*:)(\d+\.\d+\.\d+\.\d+)$/)
+  if (tail) {
+    const v4 = parseIPv4(tail[2])
+    if (!v4) return null
+    ip = tail[1] + (v4.n >> 16n).toString(16) + ':' + (v4.n & 0xffffn).toString(16)
+  }
+  const halves = ip.split('::')
+  if (halves.length > 2) return null
+  const head = halves[0] ? halves[0].split(':') : []
+  const rest = halves[1] ? halves[1].split(':') : []
+  const missing = 8 - head.length - rest.length
+  if (halves.length === 1 ? missing !== 0 : missing < 1) return null
+  let n = 0n
+  for (const g of [...head, ...Array(missing).fill('0'), ...rest]) {
+    if (!/^[0-9a-fA-F]{1,4}$/.test(g)) return null
+    n = (n << 16n) | BigInt('0x' + g)
+  }
+  return { bits: 128, n }
+}
+
+function parseIP(ip) {
+  return ip.includes(':') ? parseIPv6(ip) : parseIPv4(ip)
+}
+
+function inCIDR(ip, cidr) {
+  const [net, len] = cidr.split('/')
+  const a = parseIP(ip)
+  const b = parseIP(net)
+  if (!a || !b || a.bits !== b.bits) return false
+  const bits = len === undefined ? a.bits : /^\d+$/.test(len) ? +len : -1
+  if (bits < 0 || bits > a.bits) return false
+  const shift = BigInt(a.bits - bits)
+  return (a.n >> shift) === (b.n >> shift)
+}
+
+// ---------------------------------------------------------------- 转发
+// 去掉 Cloudflare 和代理链添加的请求头
+function upstreamHeaders(request) {
+  const headers = new Headers(request.headers)
+  for (const name of [...headers.keys()]) {
+    if (name === 'host' || name.startsWith('cf-') || name.startsWith('x-forwarded-') || name === 'x-real-ip') {
+      headers.delete(name)
+    }
+  }
+  return headers
+}
+
+// 官方镜像在 Hub 上的全名是 library/<名字>
+function addLibraryToScope(scope) {
+  return scope.replace(/(^| )repository:([^/: ]+):/g, '$1repository:library/$2:')
+}
+
+async function handleToken(request, url) {
+  const target = new URL('/token', AUTH)
+  for (const [key, value] of url.searchParams) {
+    target.searchParams.append(key, key === 'scope' ? addLibraryToScope(value) : value)
+  }
+  const init = { method: request.method, headers: upstreamHeaders(request) }
+  if (request.method === 'POST') init.body = await request.arrayBuffer()
+  return fetch(target, init)
+}
+
+async function handleRegistry(request, url) {
+  // 只有一段的仓库名（如 nginx）才补 library/；styxworks/charon 保持原样
+  const path = url.pathname.replace(/^\/v2\/([^/]+)\/(manifests|blobs|tags)\//, '/v2/library/$1/$2/')
+  const readOnly = request.method === 'GET' || request.method === 'HEAD'
+
+  let target = new URL(path + url.search, HUB)
+  let upstream = await fetch(target, {
+    method: request.method,
+    headers: upstreamHeaders(request),
+    body: readOnly ? undefined : request.body,
+    redirect: 'manual'
+  })
+
+  // 镜像层会重定向到 Hub 的 CDN。由 Worker 代为下载，客户端不必能直连 CDN
+  for (let i = 0; readOnly && i < MAX_REDIRECTS; i++) {
+    const location = upstream.headers.get('location')
+    if (![301, 302, 303, 307, 308].includes(upstream.status) || !location) break
+    target = new URL(location, target)
+    // CDN 使用签名链接，带上 Authorization 会被拒绝
+    const headers = upstreamHeaders(request)
+    headers.delete('authorization')
+    upstream = await fetch(target, { method: request.method, headers, redirect: 'manual' })
+  }
+
+  const headers = new Headers(upstream.headers)
+  // 让客户端回到本中继取 token，而不是直连 auth.docker.io
+  const challenge = headers.get('www-authenticate')
+  if (challenge) headers.set('www-authenticate', challenge.replace(AUTH, url.origin))
+  headers.delete('content-security-policy')
+  headers.delete('clear-site-data')
+  headers.set('access-control-allow-origin', '*')
+
+  return new Response(upstream.body, { status: upstream.status, headers })
+}
+
+export default {
+  async fetch(request, env) {
+    const url = new URL(request.url)
+
+    // 来源限制。只信任 CF-Connecting-IP，X-Forwarded-For 可以伪造
+    const allowList = (env.ALLOW_CIDRS || '').split(',').map(s => s.trim()).filter(Boolean)
+    if (allowList.length > 0) {
+      const clientIP = request.headers.get('CF-Connecting-IP') || ''
+      if (!allowList.some(cidr => inCIDR(clientIP, cidr))) {
+        return new Response(`Forbidden: ${clientIP} is not in ALLOW_CIDRS\n`, { status: 403 })
+      }
+    }
+
+    if (url.pathname === '/token') return handleToken(request, url)
+    if (url.pathname === '/v2' || url.pathname.startsWith('/v2/')) return handleRegistry(request, url)
+
+    return new Response(FAKE_PAGE, { headers: { 'Content-Type': 'text/html; charset=utf-8' } })
+  }
+}
