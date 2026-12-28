@@ -3,6 +3,9 @@
 // 部署: 运行 ./deploy-worker.sh，或手动粘贴到 Workers（Pages 项目中需改名为 _worker.js）。
 // 变量: ALLOW_CIDRS  逗号分隔，支持 IPv4 和 IPv6，如 "203.0.113.0/24,2001:db8::/32"
 //       必须设置，留空时拒绝所有请求。
+//       DOCKERHUB_USERNAME / DOCKERHUB_TOKEN（可选，须同时设置）: 用自己的账号
+//       申请拉取 token，避免与其他用户共用匿名限额。TOKEN 请用权限为
+//       "Public Repo Read-only" 的个人访问令牌，并按 Secret 类型保存。
 // 它只做拉取转发（GET/HEAD），不支持 push，也不缓存镜像。
 
 const HUB = 'https://registry-1.docker.io'
@@ -100,7 +103,35 @@ function addLibraryToScope(scope) {
   return scope.replace(/(^| )repository:([^/: ]+):/g, '$1repository:library/$2:')
 }
 
-async function handleToken(request, url) {
+// 只保留仓库的拉取权限，避免账号 token 被申请到其他权限
+function pullOnlyScopes(values) {
+  return values.flatMap(value => value.split(' '))
+    .map(scope => scope.match(/^repository:([^:]+):/))
+    .filter(Boolean)
+    .map(match => `repository:${match[1]}:pull`)
+}
+
+// 用中继配置的账号申请 token。不透传客户端的其他参数
+// （如 offline_token 会换来长期有效的 refresh token）
+async function accountToken(request, url, env) {
+  const target = new URL('/token', AUTH)
+  target.searchParams.set('service', 'registry.docker.io')
+  for (const scope of pullOnlyScopes(url.searchParams.getAll('scope').map(addLibraryToScope))) {
+    target.searchParams.append('scope', scope)
+  }
+  const headers = upstreamHeaders(request)
+  headers.set('authorization', 'Basic ' + btoa(`${env.DOCKERHUB_USERNAME}:${env.DOCKERHUB_TOKEN}`))
+  const upstream = await fetch(target, { headers })
+  const responseHeaders = new Headers(upstream.headers)
+  responseHeaders.delete('access-control-allow-origin')
+  return new Response(upstream.body, { status: upstream.status, headers: responseHeaders })
+}
+
+async function handleToken(request, url, env) {
+  if (env.DOCKERHUB_USERNAME && env.DOCKERHUB_TOKEN) {
+    if (request.method !== 'GET') return new Response('Method Not Allowed\n', { status: 405, headers: { Allow: 'GET' } })
+    return accountToken(request, url, env)
+  }
   const target = new URL('/token', AUTH)
   for (const [key, value] of url.searchParams) {
     target.searchParams.append(key, key === 'scope' ? addLibraryToScope(value) : value)
@@ -164,7 +195,7 @@ export default {
       return new Response(`Forbidden: ${clientIP} is not in ALLOW_CIDRS\n`, { status: 403 })
     }
 
-    if (url.pathname === '/token') return handleToken(request, url)
+    if (url.pathname === '/token') return handleToken(request, url, env)
     if (url.pathname === '/v2' || url.pathname.startsWith('/v2/')) return handleRegistry(request, url)
 
     return new Response(FAKE_PAGE, { headers: { 'Content-Type': 'text/html; charset=utf-8' } })

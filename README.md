@@ -153,7 +153,11 @@ The rootful script takes the same two variables. / rootful 脚本支持同样的
 
 [`worker.js`](worker.js) relays Docker Hub through Cloudflare Workers (it does not cache). It is pull only and serves only the addresses in `ALLOW_CIDRS`. To deploy it through the API, fill in the `CLOUDFLARE_*` variables in `.env`, then run the script below; it asks before replacing a Worker with the same name. `workers.dev` may be unreachable from some networks, so bind your own domain. You can also paste `worker.js` into the dashboard and set `ALLOW_CIDRS` yourself.
 
+Anonymous pulls through the relay share Docker Hub's per-IP limit with other Workers users and often get HTTP 429. Set `DOCKERHUB_USERNAME` and `DOCKERHUB_TOKEN` (both) so the relay uses your account's limit instead. Use a "Public Repo Read-only" access token, never your password; every allowed address spends this account's quota.
+
 [`worker.js`](worker.js) 通过 Cloudflare Workers 中继 Docker Hub（不做缓存），只支持拉取，且只服务 `ALLOW_CIDRS` 中的地址。用 API 部署：在 `.env` 中填写 `CLOUDFLARE_*` 变量后运行下面的脚本；覆盖同名 Worker 前会询问。部分网络访问不了 `workers.dev`，建议绑定自有域名。也可以手动把 `worker.js` 粘贴到控制台并自行设置 `ALLOW_CIDRS`。
+
+匿名拉取时，中继和其他 Workers 用户共用 Docker Hub 的按 IP 限额，经常返回 HTTP 429。同时设置 `DOCKERHUB_USERNAME` 和 `DOCKERHUB_TOKEN` 后，改按你的账号计算限额。请使用权限为 "Public Repo Read-only" 的访问令牌，不要用账号密码；白名单内的机器都消耗该账号的额度。
 
 ```bash
 ./deploy-worker.sh --dry-run
