@@ -10,7 +10,7 @@ set -euo pipefail
 # 命令行里已设置的环境变量优先
 load_dotenv() {
     local file line key value
-    local keys=" CLOUDFLARE_API_TOKEN CLOUDFLARE_ACCOUNT_ID CLOUDFLARE_WORKER_NAME CLOUDFLARE_ALLOW_CIDRS CLOUDFLARE_CUSTOM_DOMAIN CLOUDFLARE_ZONE_ID "
+    local keys=" CLOUDFLARE_API_TOKEN CLOUDFLARE_ACCOUNT_ID CLOUDFLARE_WORKER_NAME CLOUDFLARE_ALLOW_CIDRS CLOUDFLARE_CUSTOM_DOMAIN CLOUDFLARE_ZONE_ID DOCKERHUB_USERNAME DOCKERHUB_TOKEN "
     file="$SCRIPT_DIR/.env"
     [[ -f "$file" && -r "$file" ]] || return 0
     if [[ -n "$(find "$file" -perm /077 2>/dev/null)" ]]; then
@@ -80,6 +80,8 @@ CLOUDFLARE_WORKER_NAME="${CLOUDFLARE_WORKER_NAME:-charon-hub-relay}"
 CLOUDFLARE_ALLOW_CIDRS="${CLOUDFLARE_ALLOW_CIDRS:-}"
 CLOUDFLARE_CUSTOM_DOMAIN="${CLOUDFLARE_CUSTOM_DOMAIN:-}"
 CLOUDFLARE_ZONE_ID="${CLOUDFLARE_ZONE_ID:-}"
+DOCKERHUB_USERNAME="${DOCKERHUB_USERNAME:-}"
+DOCKERHUB_TOKEN="${DOCKERHUB_TOKEN:-}"
 
 [[ -n "$CLOUDFLARE_API_TOKEN" ]] || die "缺少 CLOUDFLARE_API_TOKEN（见 env.example）"
 [[ "$CLOUDFLARE_ACCOUNT_ID" =~ ^[0-9a-f]{32}$ ]] || die "CLOUDFLARE_ACCOUNT_ID 应为 32 位十六进制"
@@ -91,12 +93,18 @@ if [[ -n "$CLOUDFLARE_CUSTOM_DOMAIN" ]]; then
     [[ "$CLOUDFLARE_CUSTOM_DOMAIN" =~ ^[A-Za-z0-9.-]+$ ]] || die "CLOUDFLARE_CUSTOM_DOMAIN 只填域名，不带 https://"
     [[ "$CLOUDFLARE_ZONE_ID" =~ ^[0-9a-f]{32}$ ]] || die "使用自定义域名时需要 CLOUDFLARE_ZONE_ID"
 fi
+if [[ -n "$DOCKERHUB_USERNAME$DOCKERHUB_TOKEN" ]]; then
+    [[ -n "$DOCKERHUB_USERNAME" && -n "$DOCKERHUB_TOKEN" ]] || die "DOCKERHUB_USERNAME 和 DOCKERHUB_TOKEN 需同时设置"
+    [[ "$DOCKERHUB_USERNAME" =~ ^[A-Za-z0-9_.@-]+$ ]] || die "DOCKERHUB_USERNAME 格式不对"
+    [[ "$DOCKERHUB_TOKEN" =~ ^[A-Za-z0-9_-]+$ ]] || die "DOCKERHUB_TOKEN 格式不对（应为访问令牌 dckr_pat_...，不要用账号密码）"
+fi
 [[ -f "$SCRIPT_DIR/worker.js" ]] || die "找不到 $SCRIPT_DIR/worker.js"
 command -v curl &> /dev/null || die "需要 curl"
 
 echo "Worker:      $CLOUDFLARE_WORKER_NAME"
 echo "ALLOW_CIDRS: $ALLOW_CIDRS"
 echo "访问入口:    ${CLOUDFLARE_CUSTOM_DOMAIN:-workers.dev 子域名}"
+echo "Docker Hub:  ${DOCKERHUB_USERNAME:-匿名（与其他 Workers 用户共用限额）}"
 if [[ "$DRY_RUN" == "true" ]]; then
     echo "（dry-run: 未访问 Cloudflare）"
     exit 0
@@ -113,8 +121,14 @@ fi
 
 tmp="$(mktemp)"
 trap 'rm -f "$tmp"' EXIT
-printf '{"main_module":"worker.js","compatibility_date":"2026-12-01","bindings":[{"type":"plain_text","name":"ALLOW_CIDRS","text":"%s"}]}' \
-    "$ALLOW_CIDRS" > "$tmp"
+# 账号凭据按 secret 上传；只写入权限为 600 的临时文件，不经过命令行参数
+bindings="$(printf '{"type":"plain_text","name":"ALLOW_CIDRS","text":"%s"}' "$ALLOW_CIDRS")"
+if [[ -n "$DOCKERHUB_TOKEN" ]]; then
+    bindings+="$(printf ',{"type":"secret_text","name":"%s","text":"%s"}' \
+        DOCKERHUB_USERNAME "$DOCKERHUB_USERNAME" DOCKERHUB_TOKEN "$DOCKERHUB_TOKEN")"
+fi
+printf '{"main_module":"worker.js","compatibility_date":"2026-12-01","bindings":[%s]}' \
+    "$bindings" > "$tmp"
 
 echo "⏳ 上传 worker.js..."
 cf_api PUT "/workers/scripts/$CLOUDFLARE_WORKER_NAME" \
