@@ -38,7 +38,7 @@ die() {
 }
 
 # 调用 Cloudflare API。token 经 stdin 传给 curl，不出现在进程列表
-# 成功返回 0；响应体存入 CF_BODY（已去掉空白），状态码存入 CF_CODE
+# 成功返回 0；响应原文存入 CF_RAW，去掉空白的副本存入 CF_BODY（供匹配），状态码存入 CF_CODE
 cf_api() {
     local method="$1" path="$2" response
     shift 2
@@ -47,12 +47,36 @@ cf_api() {
             "https://api.cloudflare.com/client/v4/accounts/$CLOUDFLARE_ACCOUNT_ID$path")" \
         || die "无法连接 Cloudflare API"
     CF_CODE="${response##*$'\n'}"
-    CF_BODY="$(tr -d ' \n\r\t' <<<"${response%$'\n'*}")"
+    CF_RAW="${response%$'\n'*}"
+    CF_BODY="$(tr -d ' \n\r\t' <<<"$CF_RAW")"
     [[ "$CF_CODE" == 2* && "$CF_BODY" == *'"success":true'* ]]
 }
 
 cf_fail() {
-    die "$1 失败 (HTTP $CF_CODE): $CF_BODY"
+    die "$1 失败 (HTTP $CF_CODE): $CF_RAW"
+}
+
+# 绑定域名返回 409 时说明占用情况和处理办法。只查询，不改动已有配置
+domain_in_use() {
+    local error="$CF_RAW" owner=""
+    if cf_api GET "/workers/domains?hostname=$CLOUDFLARE_CUSTOM_DOMAIN"; then
+        owner="$(grep -o '"service":"[^"]*"' <<<"$CF_BODY" | head -n1 | cut -d'"' -f4 || true)"
+    fi
+    echo "❌ 绑定域名失败 (HTTP 409): $error"
+    echo
+    echo "Worker 代码和变量已上传，$CLOUDFLARE_CUSTOM_DOMAIN 的现有指向没有改动。处理办法（任选一种）:"
+    echo "  A. 换一个未使用的子域名: 修改 CLOUDFLARE_CUSTOM_DOMAIN 后重新运行本脚本"
+    echo "  B. 沿用这个域名（从移除到重新绑定期间域名不可用）:"
+    if [[ -n "$owner" && "$owner" != "$CLOUDFLARE_WORKER_NAME" ]]; then
+        echo "     1) 它绑定在 Worker \"$owner\" 上: 在该 Worker 的 Settings → Domains & Routes 中移除"
+        echo "     2) 重新运行本脚本"
+    else
+        echo "     1) 如果它是某个 Pages 项目的域名: 在 DNS 中删除指向 *.pages.dev 的 CNAME 记录，"
+        echo "        再到该项目的 Custom domains 中移除域名"
+        echo "     2) 否则检查 DNS 记录和其他 Worker 是否占用了它"
+        echo "     3) 重新运行本脚本"
+    fi
+    exit 1
 }
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -140,7 +164,7 @@ if [[ -n "$CLOUDFLARE_CUSTOM_DOMAIN" ]]; then
     echo "⏳ 绑定自定义域名..."
     cf_api PUT /workers/domains -H 'Content-Type: application/json' --data \
         "{\"hostname\":\"$CLOUDFLARE_CUSTOM_DOMAIN\",\"service\":\"$CLOUDFLARE_WORKER_NAME\",\"zone_id\":\"$CLOUDFLARE_ZONE_ID\",\"enabled\":true}" \
-        || cf_fail "绑定域名（代码已上传）"
+        || { [[ "$CF_CODE" != "409" ]] || domain_in_use; cf_fail "绑定域名（代码已上传）"; }
     URL="https://$CLOUDFLARE_CUSTOM_DOMAIN"
 else
     cf_api POST "/workers/scripts/$CLOUDFLARE_WORKER_NAME/subdomain" \
